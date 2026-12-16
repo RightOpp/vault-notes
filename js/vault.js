@@ -109,6 +109,9 @@ async function deleteFileIfUnused(fid) {
   hooks.changed();
 }
 
+// An encrypted record never carries readable fields.
+function stripPlain(d) { const x = { ...d }; for (const k of ['title', 'html', 'tags', 'atts']) delete x[k]; return x; }
+
 function ingest(kind, d) {
   if (kind === 'lock') S.locks.set(d.id, d);
   else if (kind === 'notebook') S.notebooks.set(d.id, d);
@@ -138,10 +141,17 @@ export async function load() {
 }
 
 // Called by sync when a record arrives from (or is deleted in) Dropbox.
+// Sync calls this before it writes Dropbox's version of a note locally, so a save already under
+// way on this device knows to keep its own version as a copy.
+export function incoming(kind, id) {
+  if (kind === 'note') S.rgen.set(id, (S.rgen.get(id) || 0) + 1);
+}
+
 export async function applyRemote(kind, id, d) {
   if (kind === 'note') {
+    incoming(kind, id);
     if (hooks.beforeRemote) { try { await hooks.beforeRemote(id, d); } catch (e) { console.error('beforeRemote', e); } }
-    S.rgen.set(id, (S.rgen.get(id) || 0) + 1);
+    incoming(kind, id);
   }
   if (!d) {
     if (kind === 'note') { S.notes.delete(id); S.plain.delete(id); }
@@ -223,7 +233,9 @@ export function readLock(rec) { return rec.lid || null; }
 
 // ---------- notes ----------
 
-async function persistNote(id, allow = false) {
+// mode: 'content' (title, text, tags or attachments changed), 'outer' (pinned, trash, notebook,
+// own lock changed) or 'quiet' (re-encryption only, from reconcile).
+async function persistNote(id, allow = false, mode = 'content', retried = false) {
   const rec = S.notes.get(id), p = S.plain.get(id);
   if (!rec || !p) throw new LockedError(rec && rec.lid);
   const gen = S.rgen.get(id) || 0;
@@ -261,12 +273,22 @@ async function persistNote(id, allow = false) {
     id, type: 'note', notebookId: rec.notebookId, created: rec.created, updated: rec.updated,
     pinned: !!rec.pinned, trashed: rec.trashed || 0, ownLid: rec.ownLid || null, files, lid: target,
   };
+  // Re-encryption that changed nothing (every attachment still out of reach): do not re-save.
+  if (mode === 'quiet' && !drop.length && (rec.lid || null) === target) return rec;
   if (target) out.enc = await C.encJSON(key, p, 'note:' + id);
   else Object.assign(out, { title: p.title, html: p.html, tags: p.tags, atts: p.atts });
-  // If Dropbox's version arrived while this one was being prepared, keep both: this version
-  // becomes a conflict copy straight away, so a later save cannot overwrite it.
+  // Dropbox's version arrived while this one was being prepared.
   if ((S.rgen.get(id) || 0) !== gen) {
-    await conflictCopy(out);
+    if (mode === 'content') {
+      // Keep both: this version becomes a conflict copy at once, so a later save cannot overwrite it.
+      const copy = await conflictCopy(out);
+      emit({ type: 'clash', id, copy });
+    } else if (mode === 'outer' && !retried && S.notes.has(id)) {
+      // Only pinning, trash or notebook changed here: apply that to Dropbox's version instead.
+      const cur = S.notes.get(id);
+      for (const k of ['pinned', 'trashed', 'notebookId', 'ownLid']) cur[k] = rec[k];
+      await persistAny(id, allow, true);
+    } // 'quiet': the next reconcile tries again
     for (const fid of drop) await deleteFileIfUnused(fid);
     return out;
   }
@@ -279,11 +301,11 @@ async function persistNote(id, allow = false) {
 }
 
 // Saves outer fields (pinned, trashed, notebook). Re-encrypts if the note can be read.
-async function persistAny(id, allow = false) {
+async function persistAny(id, allow = false, retried = false) {
   const rec = S.notes.get(id);
   if (S.plain.has(id)) {
     const t = effTarget(rec, allow);
-    if (!t || S.keys.has(t)) return persistNote(id, allow);
+    if (!t || S.keys.has(t)) return persistNote(id, allow, 'outer', retried);
     if (!rec.lid) throw new LockedError(t, 'Unlock the destination first.');
   } else if (allow && rec.lid && !targetLid(rec)) {
     throw new LockedError(rec.lid, 'Unlock this note first.');
@@ -304,7 +326,7 @@ export async function reconcile(allow = null) {
     // rather than re-saving (and re-uploading) the note at every sync.
     const now = Date.now();
     if ((r.lid || null) === t && r.files.every(f => (f.lid || null) === t || now - (S.failed.get(f.id) || 0) < 10 * 60 * 1000)) continue;
-    try { await persistNote(r.id, ok); n++; emit({ type: 'note', id: r.id, quiet: true }); } catch (e) { console.warn('reconcile', r.id, e); }
+    try { await persistNote(r.id, ok, 'quiet'); n++; emit({ type: 'note', id: r.id, quiet: true }); } catch (e) { console.warn('reconcile', r.id, e); }
   }
   return n;
 }
@@ -447,8 +469,12 @@ export async function conflictCopy(d) {
   if (p && c.lid) p.title = (p.title || 'Untitled') + ' (conflict copy)';
   // Re-encrypt when we can: an encrypted copy gets its own id inside the encryption, and a plain
   // copy whose notebook is now locked must not go to Dropbox in plain text.
-  if (p && (c.lid || (t && S.keys.has(t)))) await persistNote(id);
-  else await writeItem(path.note(id), c);
+  let done = false;
+  if (p && (c.lid || (t && S.keys.has(t)))) {
+    try { await persistNote(id); done = true; } catch (e) { if (!e.locked) throw e; }
+  }
+  // Otherwise store it as it is (still encrypted under its old lock, or plain text that sync holds back).
+  if (!done) await writeItem(path.note(id), c.lid ? stripPlain(c) : c);
   emit({ type: 'note', id });
   return id;
 }
@@ -467,7 +493,7 @@ export async function forkNote(id, { title, html, tags }) {
   S.plain.set(nid, { title: (title || 'Untitled') + ' (conflict copy)', html, tags: tags || [], atts });
   try { await persistNote(nid); }
   catch (e) {
-    if (!e.locked) throw e;
+    if (!e.locked) { S.notes.delete(nid); S.plain.delete(nid); throw e; }
     // Its notebook is locked with a password not entered here: keep it under the note's own lock.
     c.ownLid = rec.lid || null;
     if (c.ownLid) await persistNote(nid);
@@ -672,7 +698,7 @@ export async function setNoteLock(id, password, hint) {
   const lid = password ? await newLock(password, hint) : null;
   const old = rec.ownLid;
   rec.ownLid = lid;
-  try { await persistNote(id, true); } catch (e) { rec.ownLid = old; throw e; }
+  try { await persistNote(id, true, 'outer'); } catch (e) { rec.ownLid = old; throw e; }
   emit({ type: 'note', id });
 }
 

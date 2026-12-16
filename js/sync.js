@@ -121,8 +121,9 @@ async function dropMissing(seen) {
   for (const r of await db.all('items')) {
     if (!r.rev || seen.has(r.path)) continue;
     if (r.dirty && !r.deleted) { await db.update('items', r.path, c => (c ? { ...c, rev: null } : undefined)); continue; }
-    await db.del('items', r.path);
     const pp = V.parsePath(r.path);
+    if (pp) V.incoming(pp.kind, pp.id);
+    await db.del('items', r.path);
     if (pp && !r.deleted) await V.applyRemote(pp.kind, pp.id, null);
   }
   for (const r of await db.all('files')) {
@@ -154,6 +155,7 @@ async function takeFromRemote(p) {
   let data = null;
   try { data = JSON.parse(await got.blob.text()); } catch { /* unreadable */ }
   if (!data || !V.validRecord(pp.kind, pp.id, data)) { await db.del('items', p); return; }
+  V.incoming(pp.kind, pp.id);
   await db.update('items', p, c => ({ path: p, data, rev: got.rev, dirty: false, deleted: false, v: c ? c.v || 0 : 0 }));
   await V.applyRemote(pp.kind, pp.id, data);
 }
@@ -169,11 +171,13 @@ async function applyEntry(e) {
     if (!cur) return;
     if (isFile) { await remoteFileGone(cur); return; }
     if (cur.dirty && !cur.deleted) { await db.update(store, e.path, c => (c ? { ...c, rev: null } : undefined)); return; }
+    V.incoming(pp.kind, pp.id);
     await db.del(store, e.path);
     await V.applyRemote(pp.kind, pp.id, null);
     return;
   }
   if (cur && cur.rev === e.rev) return;
+  if (!isFile) V.incoming(pp.kind, pp.id);
 
   if (isFile) {
     // Files never change once written, so a matching path means the same bytes.
@@ -203,6 +207,7 @@ const contentKey = d => JSON.stringify([d.title, d.html, d.tags, d.atts, d.enc, 
 async function resolveConflict(pp, local, remoteData, remoteRev) {
   const p = local.path;
   const takeRemote = async () => {
+    V.incoming(pp.kind, pp.id);
     await db.update('items', p, c => ({ path: p, data: remoteData, rev: remoteRev, dirty: false, deleted: false, v: c ? c.v || 0 : 0 }));
     await V.applyRemote(pp.kind, pp.id, remoteData);
   };
@@ -306,7 +311,7 @@ async function push() {
   }
 }
 
-// Disconnect: forget the cursor and every revision, so a later connection starts cleanly.
+// Disconnect: forget the cursor, so a later connection lists everything again (revisions are kept).
 export async function forget() {
   await db.del('meta', 'cursor');
   Sync.lastSync = 0;

@@ -94,6 +94,7 @@ export class Editor {
   async open(id, { focus = false, highlight = null } = {}) {
     await this.flush();
     this.noteId = id;
+    this.shown = null;
     this.highlightTerms = highlight;
     if (!id || !V.S.notes.has(id)) { this.noteId = null; this.show('empty'); return; }
     if (!V.isReadable(id)) { this.renderLocked(); return; }
@@ -106,6 +107,7 @@ export class Editor {
     this.saveSoon.cancel();
     if (this.dirty) this.keepUnsaved();
     this.dirty = false;
+    this.shown = null;
     this.title.value = '';
     this.body.replaceChildren();
     this.tagWrap.replaceChildren();
@@ -277,10 +279,10 @@ export class Editor {
   }
 
   // The note can no longer be saved (it was locked elsewhere): offer the typing on the clipboard.
-  keepUnsaved() {
+  keepUnsaved(msg = 'This note was locked before your last changes could be saved.') {
     const text = [this.title.value, this.body.innerText].filter(Boolean).join('\n\n');
     if (!text.trim()) return;
-    toast('This note was locked before your last changes could be saved.', { error: true, ms: 15000,
+    toast(msg, { error: true, ms: 60000,
       action: { label: 'Copy them', run: () => navigator.clipboard.writeText(text).then(() => toast('Copied.')).catch(() => {}) } });
   }
 
@@ -294,9 +296,9 @@ export class Editor {
   // as a copy, so neither version is lost.
   async beforeRemote(id, d) {
     if (id !== this.noteId || !this.dirty || !V.isReadable(id)) return;
-    if (d && this.sameAsShown(await V.peek(d))) return;
+    this.saveSoon.cancel(); // no save may start while we look at Dropbox's version
+    if (d && this.sameAsShown(await V.peek(d))) { if (this.dirty) this.saveSoon(); return; }
     if (id !== this.noteId || !this.dirty) return;
-    this.saveSoon.cancel();
     this.dirty = false;
     try {
       const copy = await V.forkNote(id, { title: this.title.value, html: this.serialize(), tags: this.tags() });
@@ -305,7 +307,7 @@ export class Editor {
     } catch (e) {
       // Never save over the other version: offer the typing on the clipboard instead.
       console.error(e);
-      this.keepUnsaved();
+      this.keepUnsaved('This note was changed on another device and your unsaved changes could not be kept as a copy.');
     }
   }
 
@@ -313,7 +315,7 @@ export class Editor {
   remoteChanged() {
     if (!this.noteId) return;
     if (!V.S.notes.has(this.noteId)) { this.open(null); return; }
-    if (!V.isReadable(this.noteId)) { if (this.dirty) this.keepUnsaved(); this.renderLocked(); return; }
+    if (!V.isReadable(this.noteId)) { this.renderLocked(); return; } // renderLocked offers any unsaved typing
     const p = V.S.plain.get(this.noteId);
     // Only outer details changed: keep the cursor and any typing.
     if (this.sameAsShown(p)) { this.renderHead(); this.updateMeta(); return; }
@@ -329,7 +331,10 @@ export class Editor {
 
   // Attachments got new file ids after re-encryption.
   renameFiles(map) {
-    for (const [o, n] of Object.entries(map)) for (const x of this.body.querySelectorAll(`[data-file="${o}"]`)) x.dataset.file = n;
+    for (const [o, n] of Object.entries(map)) {
+      for (const x of this.body.querySelectorAll(`[data-file="${o}"]`)) x.dataset.file = n;
+      if (this.shown) this.shown.html = this.shown.html.split(`data-file="${o}"`).join(`data-file="${n}"`);
+    }
   }
 
   // ---------- formatting ----------

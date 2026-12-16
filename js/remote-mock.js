@@ -30,25 +30,27 @@ export class MockRemote {
   // page: entries per page of a full listing (small values test multi-page listings).
   constructor(page = 2000) { this.label = 'Simulated Dropbox'; this.page = page; }
 
-  async listAll(from = 0, seqAt = null) {
+  async listAll(after = '', seqAt = null) {
     await sleep(30);
     return tx((E, M, done) => {
       const g = E.getAll(), s = M.get('seq');
       g.onsuccess = () => {
         s.onsuccess = () => {
           const seq = seqAt == null ? s.result || 0 : seqAt;
-          const all = g.result.filter(e => !e.deleted).sort((a, b) => (a.path < b.path ? -1 : 1));
-          const part = all.slice(from, from + this.page);
-          const more = from + this.page < all.length;
-          done({ entries: part.map(e => ({ path: e.path, rev: e.rev, size: e.size, deleted: false })), cursor: more ? `L${from + this.page}:${seq}` : String(seq), hasMore: more });
+          // Page by path, so entries added or deleted between pages do not shift the pages.
+          const all = g.result.filter(e => !e.deleted && e.path > after).sort((a, b) => (a.path < b.path ? -1 : 1));
+          const part = all.slice(0, this.page);
+          const more = all.length > this.page;
+          const last = part.length ? part[part.length - 1].path : after;
+          done({ entries: part.map(e => ({ path: e.path, rev: e.rev, size: e.size, deleted: false })), cursor: more ? `L${encodeURIComponent(last)}|${seq}` : String(seq), hasMore: more });
         };
       };
     });
   }
 
   async listContinue(cursor) {
-    const m = /^L(\d+):(\d+)$/.exec(cursor);
-    if (m) return this.listAll(Number(m[1]), Number(m[2]));
+    const m = /^L(.*)\|(\d+)$/.exec(cursor);
+    if (m) return this.listAll(decodeURIComponent(m[1]), Number(m[2]));
     await sleep(30);
     const c = Number(cursor) || 0;
     return tx((E, M, done) => {
