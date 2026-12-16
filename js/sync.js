@@ -177,7 +177,6 @@ async function applyEntry(e) {
     return;
   }
   if (cur && cur.rev === e.rev) return;
-  if (!isFile) V.incoming(pp.kind, pp.id);
 
   if (isFile) {
     // Files never change once written, so a matching path means the same bytes.
@@ -194,6 +193,9 @@ async function applyEntry(e) {
   try { data = JSON.parse(await blob.text()); } catch { return; }
   if (!V.validRecord(pp.kind, pp.id, data)) return;
   let local = null;
+  // Only now, with a real change from Dropbox in hand: a save already under way here keeps its
+  // own version as a copy.
+  V.incoming(pp.kind, pp.id);
   await db.update('items', e.path, c => {
     if (c && c.dirty) { local = c; return undefined; }
     return { path: e.path, data, rev, dirty: false, deleted: false, v: c ? c.v || 0 : 0 };

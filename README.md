@@ -70,7 +70,7 @@ Locked notebooks need their password once on each device (and again after they a
 
 ## Good to know
 
-- If the same note is changed on two devices before they sync, neither change is lost: the other version appears beside it as "(conflict copy)". This includes a note you are typing in when a change to its text arrives from another device (a change only to pinning or the Trash does not interrupt your typing). In the rare case that the copy cannot be made, the app shows your unsaved text with a button to copy it. A note deleted on one device but edited on another is kept.
+- If the same note is changed on two devices before they sync, neither change is lost: the other version appears beside it as "(conflict copy)". This includes a note you are typing in when a change to its text arrives from another device (a change only to pinning or the Trash does not interrupt your typing). In the rare case that the copy cannot be made, a message with a "Copy them" button lets you copy your unsaved text for a minute. If two devices change pinning, the Trash or the notebook of the same note at the same moment, each change is applied in turn. A note deleted on one device but edited on another is kept.
 - A note edited offline on one device after its notebook was locked on another waits on that device, with any attachments added to it (none of it is uploaded in plain text), until you unlock the notebook there. The sync button's tooltip says when this is happening.
 - Text reading (OCR) is English only and runs on the device. The first time, it loads about 7 MB of reading software, which is then kept for offline use. Turn it off in Settings if you prefer.
 - **Settings › Free up space** removes downloaded attachments from a phone; they download again when opened.
