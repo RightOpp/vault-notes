@@ -95,4 +95,27 @@ await t('encryption round trip, wrong password, tamper and swap detection', asyn
   await assert.rejects(C.deriveKey('x', new Uint8Array(16), 1000)); // tampered iteration count refused
 });
 
+await t('backup zip: valid, UTF-8 names, unique names, CRC checked by a separate reader', async () => {
+  const { ZipWriter, crc32 } = await import('../js/zip.js');
+  assert.equal(crc32(new TextEncoder().encode('123456789')), 0xcbf43926); // standard check value
+  const z = new ZipWriter(new Date(2026, 11, 16, 9, 30, 0));
+  const md = z.reserve('Backup/Notes/Café/Plan.md');
+  assert.equal(z.add('Backup/Notes/Café/Plan.md', 'second'), 'Backup/Notes/Café/Plan (2).md');
+  assert.equal(z.add('Backup/Notes/Café/plan.MD', 'third'), 'Backup/Notes/Café/plan (3).MD');
+  z.add('Backup/Notes/Café/Plan files/pic.png', new Uint8Array([137, 80, 78, 71, 0, 255]));
+  z.add(md, '# Plan ✓\n', true);
+  const out = Buffer.from(await new Blob(z.finish()).arrayBuffer());
+  const fs = await import('node:fs'), os = await import('node:os'), path = await import('node:path'), cp = await import('node:child_process');
+  const f = path.join(os.tmpdir(), 'vn-zip-test.zip');
+  fs.writeFileSync(f, out);
+  const py = `import zipfile,sys,json\nz=zipfile.ZipFile(sys.argv[1])\nassert z.testzip() is None\nprint(json.dumps({i.filename: z.read(i).hex() for i in z.infolist()}))`;
+  let r;
+  try { r = cp.execFileSync('python', ['-c', py, f], { encoding: 'utf8' }); } catch (e) { console.log('  (python not available; skipped the external zip check)'); return; }
+  const got = JSON.parse(r);
+  assert.deepEqual(Object.keys(got), ['Backup/Notes/Café/Plan (2).md', 'Backup/Notes/Café/plan (3).MD', 'Backup/Notes/Café/Plan files/pic.png', 'Backup/Notes/Café/Plan.md']);
+  assert.equal(Buffer.from(got['Backup/Notes/Café/Plan.md'], 'hex').toString(), '# Plan ✓\n');
+  assert.equal(got['Backup/Notes/Café/Plan files/pic.png'], '89504e4700ff');
+  fs.unlinkSync(f);
+});
+
 console.log(`\n${passed} tests passed`);

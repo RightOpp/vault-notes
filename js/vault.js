@@ -648,6 +648,14 @@ export async function readFileBytes(fid, lid) {
   return C.decBytes(key, buf, 'file:' + fid);
 }
 
+// The bytes of a file exactly as stored in Dropbox (still encrypted if it is locked).
+export async function readRawFile(fid) {
+  const r = await db.get('files', path.file(fid));
+  if (r && r.blob) return r.blob.arrayBuffer();
+  if (!hooks.fetchFile) throw new Error('This attachment is not on this device yet. Connect to Dropbox to fetch it.');
+  return (await hooks.fetchFile(path.file(fid))).arrayBuffer();
+}
+
 export function attachment(noteId, attId) {
   const p = S.plain.get(noteId), rec = S.notes.get(noteId);
   const a = p && p.atts.find(x => x.id === attId);

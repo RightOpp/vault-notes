@@ -99,7 +99,8 @@ export function download(name, blob) {
 }
 
 export function safeFileName(s) {
-  return (String(s || 'Untitled').replace(/[\\/:*?"<>|\u0000-\u001f]+/g, ' ').trim().slice(0, 80)) || 'Untitled';
+  // Cut by characters, not UTF-16 units, so an emoji is never split in half.
+  return [...String(s || 'Untitled').replace(/[\\/:*?"<>|\u0000-\u001f]+/g, ' ').trim()].slice(0, 80).join('').trim() || 'Untitled';
 }
 
 export const sleep = ms => new Promise(r => setTimeout(r, ms));

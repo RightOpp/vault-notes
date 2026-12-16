@@ -1,10 +1,10 @@
 // Offline support: the app shell is cached so the app opens with no connection.
 // Only this site's own files are cached; Dropbox traffic is never touched.
-const CACHE = 'vault-notes-1.0.9';
+const CACHE = 'vault-notes-1.1.0';
 const CORE = [
   './', './index.html', './manifest.webmanifest', './css/app.css', './icons/icon.svg', './icons/icon-192.png', './icons/icon-512.png',
   './js/app.js', './js/config.js', './js/crypto.js', './js/db.js', './js/editor.js', './js/ocr.js', './js/remote-dropbox.js',
-  './js/remote-mock.js', './js/sanitize.js', './js/search.js', './js/sync.js', './js/ui.js', './js/util.js', './js/vault.js',
+  './js/remote-mock.js', './js/sanitize.js', './js/search.js', './js/sync.js', './js/ui.js', './js/util.js', './js/vault.js', './js/zip.js',
 ];
 const EXTRA = [
   './vendor/tesseract/tesseract.min.js', './vendor/tesseract/worker.min.js', './vendor/tesseract/tesseract-core-simd-lstm.wasm.js',
