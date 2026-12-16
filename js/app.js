@@ -13,7 +13,7 @@ import { svg, icon, iconBtn, toast, errorToast, menu, dialog, confirmDlg, prompt
 import { $, el, debounce, fmtDate, fmtSize, ago, settings, saveSettings, download, safeFileName, b64 } from './util.js';
 import { DROPBOX_APP_KEY } from './config.js';
 
-export const VERSION = '1.0.1';
+export const VERSION = '1.0.2';
 const MOCK = new URLSearchParams(location.search).get('mock') === '1';
 const isImage = t => /^image\/(png|jpe?g|gif|webp|bmp|avif)$/.test(t || '');
 
@@ -359,7 +359,7 @@ function filterFor(q) {
     if (h === 'checklist' || h === 'todo') return /class="checklist"/.test(p.html);
     if (h === 'link' || h === 'links') return /href="https?:/.test(p.html);
     if (h === 'text' || h === 'ocr') return d.atts.some(a => a.text);
-    return true; // unknown word: ignore
+    return null; // unknown word: ignored either way
   };
   const typeIs = (a, t) => a.name.toLowerCase().endsWith('.' + t) || (a.type || '').includes(t);
   return id => {
@@ -380,8 +380,8 @@ function filterFor(q) {
     if (scopeTag && !d.tags.includes(scopeTag)) return false;
     if (q.tags.some(t => !d.tags.includes(t))) return false;
     if (q.notTags.some(t => d.tags.includes(t))) return false;
-    if (q.has.some(h => !hasIt(h, d, p))) return false;
-    if (q.notHas.some(h => hasIt(h, d, p))) return false;
+    if (q.has.some(h => hasIt(h, d, p) === false)) return false;
+    if (q.notHas.some(h => hasIt(h, d, p) === true)) return false;
     if (q.types.length && !d.atts.some(a => q.types.some(t => typeIs(a, t)))) return false;
     if (q.notTypes.length && d.atts.some(a => q.notTypes.some(t => typeIs(a, t)))) return false;
     return true;
@@ -983,10 +983,13 @@ async function disconnect() {
   });
   if (!v) return;
   const remote = Sync.remote;
+  await editor.flush();
   setRemote(null);
   await syncIdle();
   V.lockAll();
-  if (remote && remote.revoke) await remote.revoke();
+  const revoked = remote && remote.revoke ? await remote.revoke() : true;
+  const auth = loadAuth();
+  if (auth && auth.account) localStorage.setItem('vn.prevAccount', auth.account);
   clearAuth();
   await forget();
   if (v.erase) {
@@ -995,11 +998,11 @@ async function disconnect() {
     location.replace(location.pathname);
     return;
   }
-  // Mark everything to be uploaded again at the next connection (which may be another account).
   // Revisions and pending deletions are kept, so reconnecting to the same Dropbox loses nothing.
-  for (const r of await db.all('items')) if (!r.deleted) await db.put('items', { ...r, dirty: true });
+  // Connecting to a different account later uploads everything (see init).
   setRemote(null);
-  toast('Disconnected. Notes stay on this device.');
+  toast(revoked ? 'Disconnected. Notes stay on this device.'
+    : 'Disconnected here, but Dropbox could not be told (offline?). To withdraw access fully, remove Vault Notes under Connected apps in your Dropbox settings.', { ms: revoked ? 3000 : 12000 });
 }
 
 // ---------- sync status ----------
@@ -1020,7 +1023,7 @@ function updateStatus() {
   const b = $('#btnSync');
   b.dataset.state = Sync.status;
   $('#syncText').textContent = statusText() + (ocrQ.length ? ` · reading ${ocrQ.length}` : '');
-  const held = Sync.held ? ` ${Sync.held} note${Sync.held === 1 ? '' : 's'} will upload once ${Sync.held === 1 ? 'its' : 'their'} locked notebook is unlocked here.` : '';
+  const held = Sync.held ? ` ${Sync.held} note${Sync.held === 1 ? '' : 's'}${Sync.heldFiles ? ` and ${Sync.heldFiles} attachment${Sync.heldFiles === 1 ? '' : 's'}` : ''} will upload once the locked notebook is unlocked here.` : '';
   b.title = (Sync.error ? Sync.error.message : (Sync.lastSync ? 'Last synced ' + ago(Sync.lastSync) + '.' : '')) + held;
 }
 
@@ -1126,7 +1129,18 @@ async function init() {
   try { justConnected = await finishAuth(); } catch (e) { errorToast(e); }
   await V.load();
   if (MOCK) setRemote(new MockRemote(Number(new URLSearchParams(location.search).get('mockpage')) || 2000));
-  else { const auth = loadAuth(); if (auth) setRemote(new DropboxRemote(auth)); }
+  else {
+    const auth = loadAuth();
+    if (auth && justConnected) {
+      // A different Dropbox account than last time (or unknown): upload everything there.
+      const prev = localStorage.getItem('vn.prevAccount');
+      localStorage.removeItem('vn.prevAccount');
+      if (!prev || prev !== auth.account) {
+        for (const r of await db.all('items')) if (r.rev && !r.deleted) await db.put('items', { ...r, dirty: true });
+      }
+    }
+    if (auth) setRemote(new DropboxRemote(auth));
+  }
   updateStatus();
   if (justConnected) toast('Connected to Dropbox. Syncing your notes…', { ms: 5000 });
   const hash = location.hash.match(/^#note:([a-z0-9_-]+)$/);

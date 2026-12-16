@@ -231,9 +231,14 @@ async function resolveConflict(pp, local, remoteData, remoteRev) {
 
 async function push() {
   const R = Sync.remote;
-  // 1. New attachment files, so every note uploaded next can find its files.
+  // 1. New attachment files, so every note uploaded next can find its files. Files of notes that
+  // wait for encryption (see below) wait with them: they are not encrypted yet either.
+  const heldF = V.heldFiles();
+  let heldFiles = 0;
   for (const f of (await db.all('files')).filter(x => x.dirty && !x.deleted)) {
     if (!f.blob) continue;
+    const pp = V.parsePath(f.path);
+    if (pp && heldF.has(pp.id)) { heldFiles++; continue; }
     let rev;
     try { rev = (await R.upload(f.path, f.blob, null)).rev; } catch (e) {
       if (!e.conflict) throw e;
@@ -285,6 +290,7 @@ async function push() {
     }
   }
   Sync.held = held;
+  Sync.heldFiles = heldFiles;
 
   // 3. Attachment deletions, last, and only if no note here uses the file any more.
   for (const f of (await db.all('files')).filter(x => x.dirty && x.deleted)) {

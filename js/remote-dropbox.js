@@ -138,14 +138,18 @@ export class DropboxRemote {
   async remove(p, rev) {
     try { await this.rpc('files/delete_v2', rev ? { path: '/' + p, parent_rev: rev } : { path: '/' + p }); } catch (e) {
       if (e.notFound) return;
-      if (rev && e.status === 409 && !/too_many/.test(e.summary)) e.conflict = true;
+      // Only call it a conflict if the file really is a different version now.
+      if (rev && e.status === 409) {
+        try { const m = await this.meta(p); if (m.rev !== rev) e.conflict = true; } catch (e2) { if (e2.notFound) return; }
+      }
       throw e;
     }
   }
 
-  // Sign this device out of Dropbox (the app's access is withdrawn, not just forgotten).
+  // Withdraw this device's Dropbox access. Returns false if that failed (for example offline): the
+  // sign-in is then only forgotten here, and access can be removed in Dropbox's connected apps.
   async revoke() {
-    try { await this.call(API + 'auth/token/revoke', { method: 'POST' }); } catch { /* offline: the token still expires */ }
+    try { const res = await this.call(API + 'auth/token/revoke', { method: 'POST' }); return res.ok; } catch { return false; }
   }
 
   async meta(p) { const j = await this.rpc('files/get_metadata', { path: '/' + p }); return { rev: j.rev }; }

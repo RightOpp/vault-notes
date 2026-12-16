@@ -37,7 +37,7 @@ export class MockRemote {
       g.onsuccess = () => {
         s.onsuccess = () => {
           const seq = seqAt == null ? s.result || 0 : seqAt;
-          const all = g.result.filter(e => !e.deleted && e.seq <= seq).sort((a, b) => (a.path < b.path ? -1 : 1));
+          const all = g.result.filter(e => !e.deleted).sort((a, b) => (a.path < b.path ? -1 : 1));
           const part = all.slice(from, from + this.page);
           const more = from + this.page < all.length;
           done({ entries: part.map(e => ({ path: e.path, rev: e.rev, size: e.size, deleted: false })), cursor: more ? `L${from + this.page}:${seq}` : String(seq), hasMore: more });

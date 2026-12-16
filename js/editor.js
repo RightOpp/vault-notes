@@ -104,6 +104,7 @@ export class Editor {
   renderLocked() {
     // Clear the hidden editor too, so no text from the note stays in the page while it is locked.
     this.saveSoon.cancel();
+    if (this.dirty) this.keepUnsaved();
     this.dirty = false;
     this.title.value = '';
     this.body.replaceChildren();
@@ -146,6 +147,7 @@ export class Editor {
     this.toolbar.hidden = this.readOnly;
     this.tagInput.disabled = this.readOnly;
     this.body.innerHTML = sanitize(p.html) || '<p><br></p>'; // sanitised: safe to assign
+    this.shown = { title: p.title, html: p.html, tags: JSON.stringify(p.tags) };
     this.updateEmpty();
     this.hydrate();
     this.renderTags(p.tags);
@@ -265,6 +267,8 @@ export class Editor {
     try {
       if (!V.isReadable(id)) { this.keepUnsaved(); return; }
       await V.saveNote(id, { title: this.title.value, html: this.serialize(), tags: this.tags() });
+      const p = V.S.plain.get(id);
+      if (p && this.noteId === id) this.shown = { title: p.title, html: p.html, tags: JSON.stringify(p.tags) };
       if (this.noteId === id) this.renderHead();
     } catch (e) {
       this.dirty = true;
@@ -280,17 +284,29 @@ export class Editor {
       action: { label: 'Copy them', run: () => navigator.clipboard.writeText(text).then(() => toast('Copied.')).catch(() => {}) } });
   }
 
+  // Is this the same title, text and tags the editor started from? (Then the change from Dropbox
+  // was only to pinning, OCR text or similar, and typing can carry on.)
+  sameAsShown(p) {
+    return !!(p && this.shown && p.title === this.shown.title && p.html === this.shown.html && JSON.stringify(p.tags) === this.shown.tags);
+  }
+
   // Called before Dropbox's version of a note replaces ours. Unsaved typing in that note is kept
   // as a copy, so neither version is lost.
-  async beforeRemote(id) {
+  async beforeRemote(id, d) {
     if (id !== this.noteId || !this.dirty || !V.isReadable(id)) return;
+    if (d && this.sameAsShown(await V.peek(d))) return;
+    if (id !== this.noteId || !this.dirty) return;
     this.saveSoon.cancel();
     this.dirty = false;
     try {
       const copy = await V.forkNote(id, { title: this.title.value, html: this.serialize(), tags: this.tags() });
       toast('This note was changed on another device. Your unsaved changes are in a copy.', { ms: 10000,
         action: { label: 'Open the copy', run: () => this.app.openNote(copy) } });
-    } catch (e) { this.dirty = true; errorToast(e); }
+    } catch (e) {
+      // Never save over the other version: offer the typing on the clipboard instead.
+      console.error(e);
+      this.keepUnsaved();
+    }
   }
 
   // Called when another device changed the open note.
@@ -298,9 +314,12 @@ export class Editor {
     if (!this.noteId) return;
     if (!V.S.notes.has(this.noteId)) { this.open(null); return; }
     if (!V.isReadable(this.noteId)) { if (this.dirty) this.keepUnsaved(); this.renderLocked(); return; }
+    const p = V.S.plain.get(this.noteId);
+    // Only outer details changed: keep the cursor and any typing.
+    if (this.sameAsShown(p)) { this.renderHead(); this.updateMeta(); return; }
     if (this.dirty) { // typed in the moment between the copy being made and the change arriving
       const id = this.noteId;
-      this.beforeRemote(id).then(() => { if (this.noteId === id && !this.dirty && V.isReadable(id)) this.render(); });
+      this.beforeRemote(id, null).then(() => { if (this.noteId === id && !this.dirty && V.isReadable(id)) this.render(); });
       return;
     }
     const top = this.scroll.scrollTop;

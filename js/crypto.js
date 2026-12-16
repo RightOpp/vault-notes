@@ -12,7 +12,7 @@ export const DEFAULT_ITER = 600000;
 const CHECK = 'vault-notes-check-v1';
 
 export async function deriveKey(password, salt, iter) {
-  if (!Number.isInteger(iter) || iter < 100000 || iter > 10000000) throw new Error('Unsupported lock settings');
+  if (!Number.isInteger(iter) || iter < 100000 || iter > 2000000) throw new Error('Unsupported lock settings');
   const base = await crypto.subtle.importKey('raw', te.encode(password.normalize('NFC')), 'PBKDF2', false, ['deriveKey']);
   return crypto.subtle.deriveKey(
     { name: 'PBKDF2', hash: 'SHA-256', salt, iterations: iter },
