@@ -13,7 +13,7 @@ import { svg, icon, iconBtn, toast, errorToast, menu, dialog, confirmDlg, prompt
 import { $, el, debounce, fmtDate, fmtSize, ago, settings, saveSettings, download, safeFileName, b64 } from './util.js';
 import { DROPBOX_APP_KEY } from './config.js';
 
-export const VERSION = '1.0.4';
+export const VERSION = '1.0.5';
 const MOCK = new URLSearchParams(location.search).get('mock') === '1';
 const isImage = t => /^image\/(png|jpe?g|gif|webp|bmp|avif)$/.test(t || '');
 
@@ -778,6 +778,9 @@ async function pumpOcr() {
       }
     }
     ocrQ.shift();
+    // If the result was set aside because the note changed on another device meanwhile, read again.
+    const again = V.attachment(job.noteId, job.attId);
+    if (again && again.att.ocrStatus === 'pending' && !again.att.detached && A.set.ocr && !job.retried) ocrQ.push({ ...job, retried: true });
     updateStatus();
     await new Promise(r => setTimeout(r, 50));
   }

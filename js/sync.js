@@ -193,11 +193,9 @@ async function applyEntry(e) {
   try { data = JSON.parse(await blob.text()); } catch { return; }
   if (!V.validRecord(pp.kind, pp.id, data)) return;
   let local = null;
-  // Only now, with a real change from Dropbox in hand: a save already under way here keeps its
-  // own version as a copy.
-  V.incoming(pp.kind, pp.id);
   await db.update('items', e.path, c => {
-    if (c && c.dirty) { local = c; return undefined; }
+    if (c && c.dirty) { local = c; return undefined; } // resolveConflict marks it if it takes Dropbox's
+    V.incoming(pp.kind, pp.id);
     return { path: e.path, data, rev, dirty: false, deleted: false, v: c ? c.v || 0 : 0 };
   });
   if (local) await resolveConflict(pp, local, data, rev);
@@ -230,6 +228,12 @@ async function resolveConflict(pp, local, remoteData, remoteRev) {
       return;
     }
     return takeRemote();
+  }
+  if (local.cdirty === false) {
+    // Only pinning, trash, notebook or own lock changed here: take Dropbox's version and redo those.
+    await takeRemote();
+    if (local.changes && Object.keys(local.changes).length) await V.applyOuter(pp.id, local.changes);
+    return;
   }
   const mine = local.data;
   await takeRemote();
@@ -275,7 +279,7 @@ async function push() {
     if (V.needsEncryption(it.data)) { held++; continue; }
     try {
       const { rev } = await R.upload(it.path, new Blob([JSON.stringify(it.data)], { type: 'application/json' }), it.rev);
-      await db.update('items', it.path, c => (!c ? undefined : c.v === it.v ? { ...c, rev, dirty: false } : { ...c, rev }));
+      await db.update('items', it.path, c => (!c ? undefined : c.v === it.v ? { ...c, rev, dirty: false, cdirty: false, changes: null } : { ...c, rev }));
     } catch (e) {
       if (!e.conflict) throw e;
       const pp = V.parsePath(it.path);
