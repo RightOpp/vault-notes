@@ -13,7 +13,7 @@ import { svg, icon, iconBtn, toast, errorToast, menu, dialog, confirmDlg, prompt
 import { $, el, debounce, fmtDate, fmtSize, ago, settings, saveSettings, download, safeFileName, b64 } from './util.js';
 import { DROPBOX_APP_KEY } from './config.js';
 
-export const VERSION = '1.0.5';
+export const VERSION = '1.0.6';
 const MOCK = new URLSearchParams(location.search).get('mock') === '1';
 const isImage = t => /^image\/(png|jpe?g|gif|webp|bmp|avif)$/.test(t || '');
 
@@ -1087,6 +1087,7 @@ function wire() {
     if (ev.type === 'reset') { rebuildIndex().then(render); return; }
     if (ev.type === 'ids') { if (ev.id === A.noteId) editor.renameFiles(ev.map); return; }
     if (ev.type === 'deferred') { deferredWarning(); return; }
+    if (ev.type === 'error') { toast(ev.message, { error: true, ms: 10000 }); return; }
     if (ev.type === 'clash') {
       toast('This note changed on another device while saving. Your version is kept as a conflict copy.', { ms: 10000,
         action: { label: 'Open the copy', run: () => openNote(ev.copy) } });

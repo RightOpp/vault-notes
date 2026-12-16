@@ -28,6 +28,7 @@ export const S = {
   renamed: new Map(),   // note id -> Map(old file id -> new file id), after attachments were re-encrypted
   failed: new Map(),    // file id -> time re-encrypting it last failed (not on this device, offline)
   rgen: new Map(),      // note id -> count of changes that arrived from Dropbox
+  applied: new Map(),   // note id -> value of rgen once that change was fully loaded here
 };
 
 // beforeRemote(id, data) runs before a note from Dropbox replaces the local one, so the editor can
@@ -94,8 +95,11 @@ async function writeItem(p, data, check = null, meta = null) {
       const base = c && c.dirty ? c : null;
       row.cdirty = (base ? base.cdirty !== false : false) || !!meta.content;
       const ch = { ...((base && base.changes) || {}) };
-      for (const [k, v] of Object.entries(meta.change || {})) if (k !== '$if') ch[k] = v;
+      for (const [k, v] of Object.entries(meta.change || {})) {
+        if (k === '$if') ch.$if = { ...(ch.$if || {}), ...v }; else ch[k] = v;
+      }
       row.changes = ch;
+      row.changesAllow = !!((base && base.changesAllow) || meta.allow);
     }
     return row;
   });
@@ -186,11 +190,12 @@ export async function applyRemote(kind, id, d) {
     else if (kind === 'notebook') S.notebooks.delete(id);
     else if (kind === 'lock') S.locks.delete(id);
     emit({ type: 'removed', kind, id });
-    if (kind === 'note') arrived(id);
+    if (kind === 'note') { S.applied.set(id, S.rgen.get(id) || 0); arrived(id); }
     return;
   }
   ingest(kind, d);
   if (kind === 'note' && d.lid && S.keys.has(d.lid)) await decryptNote(d).catch(e => console.warn('decrypt', e));
+  if (kind === 'note') S.applied.set(id, S.rgen.get(id) || 0);
   emit({ type: 'remote', kind, id });
   if (kind === 'note') arrived(id);
 }
@@ -309,14 +314,15 @@ async function persistNote(id, allow = false, mode = 'content', change = null, t
   if (target) out.enc = await C.encJSON(key, p, 'note:' + id);
   else Object.assign(out, { title: p.title, html: p.html, tags: p.tags, atts: p.atts });
   const same = () => (S.rgen.get(id) || 0) === gen;
-  if (same() && await writeItem(path.note(id), out, same, { content: mode === 'content', change: mode === 'outer' ? change : null })) {
-    S.notes.set(id, out);
+  S.notes.set(id, out);
+  if (same() && await writeItem(path.note(id), out, same, { content: mode === 'content', change: mode === 'outer' ? change : null, allow })) {
     if (Object.keys(map).length) emit({ type: 'ids', id, map });
     if (deferred && target) emit({ type: 'deferred', id, n: deferred });
     for (const fid of drop) await deleteFileIfUnused(fid);
     return out;
   }
   // Dropbox's version arrived while this one was being prepared.
+  if (S.notes.get(id) === out) S.notes.set(id, rec);
   {
     if (mode === 'content') {
       // Keep both: this version becomes a conflict copy at once, so a later save cannot overwrite it.
@@ -336,7 +342,10 @@ async function persistNote(id, allow = false, mode = 'content', change = null, t
 async function retryOuter(id, rec, allow, change, tries) {
   const busy = new Error('This note is being changed on another device right now. Try again in a moment.');
   if (tries >= 2) throw busy;
-  if (S.notes.get(id) === rec && !(await arrival(id, 15000))) throw busy;
+  // Wait until Dropbox's version is fully loaded here (stored, decrypted, in memory).
+  const loaded = () => (S.applied.get(id) || 0) >= (S.rgen.get(id) || 0);
+  const until = Date.now() + 15000;
+  while (!loaded()) { if (Date.now() > until || !(await arrival(id, until - Date.now()))) throw busy; }
   const cur = S.notes.get(id);
   if (!cur) return; // deleted on the other device
   // A change made only if the note is still as expected (for example restoring a notebook only
@@ -348,12 +357,18 @@ async function retryOuter(id, rec, allow, change, tries) {
 }
 
 // Sync: Dropbox's version replaced ours, but ours only changed these outer fields: apply them again.
-export async function applyOuter(id, change) {
+export async function applyOuter(id, change, allow = false) {
   const cur = S.notes.get(id);
   if (!cur || !change) return;
-  for (const [k, v] of Object.entries(change)) cur[k] = v;
-  try { await persistAny(id, 'ownLid' in change || 'notebookId' in change, change); emit({ type: 'note', id }); }
-  catch (e) { console.warn('Could not re-apply', id, e); }
+  if (change.$if && Object.entries(change.$if).some(([k, v]) => cur[k] !== v)) return;
+  const prev = {};
+  for (const [k, v] of Object.entries(change)) if (k !== '$if') { prev[k] = cur[k]; cur[k] = v; }
+  try { await persistAny(id, allow, change); emit({ type: 'note', id }); }
+  catch (e) {
+    Object.assign(cur, prev);
+    console.warn('Could not re-apply', id, e);
+    emit({ type: 'error', message: `A change to “${noteTitle(id)}” could not be kept, because the note was changed on another device at the same time. Please make it again.` });
+  }
 }
 
 async function persistAny(id, allow = false, change = null, tries = 0) {
@@ -367,7 +382,7 @@ async function persistAny(id, allow = false, change = null, tries = 0) {
   }
   // A note that cannot be read here is saved as it is, unless Dropbox's version arrived meanwhile.
   const gen = S.rgen.get(id) || 0;
-  if (await writeItem(path.note(id), rec, () => (S.rgen.get(id) || 0) === gen, { content: false, change })) return;
+  if (await writeItem(path.note(id), rec, () => (S.rgen.get(id) || 0) === gen, { content: false, change, allow })) return;
   if (change) await retryOuter(id, rec, allow, change, tries);
 }
 

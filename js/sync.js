@@ -232,7 +232,7 @@ async function resolveConflict(pp, local, remoteData, remoteRev) {
   if (local.cdirty === false) {
     // Only pinning, trash, notebook or own lock changed here: take Dropbox's version and redo those.
     await takeRemote();
-    if (local.changes && Object.keys(local.changes).length) await V.applyOuter(pp.id, local.changes);
+    if (local.changes && Object.keys(local.changes).length) await V.applyOuter(pp.id, local.changes, !!local.changesAllow);
     return;
   }
   const mine = local.data;
