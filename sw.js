@@ -1,6 +1,6 @@
 // Offline support: the app shell is cached so the app opens with no connection.
 // Only this site's own files are cached; Dropbox traffic is never touched.
-const CACHE = 'vault-notes-1.0.7';
+const CACHE = 'vault-notes-1.0.8';
 const CORE = [
   './', './index.html', './manifest.webmanifest', './css/app.css', './icons/icon.svg', './icons/icon-192.png', './icons/icon-512.png',
   './js/app.js', './js/config.js', './js/crypto.js', './js/db.js', './js/editor.js', './js/ocr.js', './js/remote-dropbox.js',

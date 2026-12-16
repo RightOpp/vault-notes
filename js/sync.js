@@ -203,11 +203,19 @@ async function applyEntry(e) {
 
 const contentKey = d => JSON.stringify([d.title, d.html, d.tags, d.atts, d.enc, d.lid, d.ownLid]);
 
-async function resolveConflict(pp, local, remoteData, remoteRev) {
+async function resolveConflict(pp, local, remoteData, remoteRev, depth = 0) {
   const p = local.path;
   const takeRemote = async () => {
-    await db.update('items', p, c => { V.incoming(pp.kind, pp.id); return { path: p, data: remoteData, rev: remoteRev, dirty: false, deleted: false, v: c ? c.v || 0 : 0 }; });
+    // If something was saved here since this conflict was looked at, look again with that save.
+    let newer = null;
+    await db.update('items', p, c => {
+      if (c && c.dirty && c.v !== local.v && depth < 3) { newer = c; return undefined; }
+      V.incoming(pp.kind, pp.id);
+      return { path: p, data: remoteData, rev: remoteRev, dirty: false, deleted: false, v: c ? c.v || 0 : 0 };
+    });
+    if (newer) { await resolveConflict(pp, newer, remoteData, remoteRev, depth + 1); return false; }
     await V.applyRemote(pp.kind, pp.id, remoteData);
+    return true;
   };
   if (pp.kind === 'lock') return takeRemote();
   if (pp.kind === 'notebook') {
@@ -221,7 +229,7 @@ async function resolveConflict(pp, local, remoteData, remoteRev) {
   if (local.deleted) return takeRemote();
   if (local.cdirty === false) {
     // Only pinning, trash, notebook or own lock changed here: take Dropbox's version and redo those.
-    await takeRemote();
+    if (!(await takeRemote())) return;
     if (local.changes && Object.keys(local.changes).length) await V.applyOuter(pp.id, local.changes, !!local.changesAllow);
     return;
   }
@@ -234,7 +242,7 @@ async function resolveConflict(pp, local, remoteData, remoteRev) {
     return takeRemote();
   }
   const mine = local.data;
-  await takeRemote();
+  if (!(await takeRemote())) return;
   await V.conflictCopy(mine);
 }
 

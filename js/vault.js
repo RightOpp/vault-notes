@@ -362,9 +362,9 @@ async function retryOuter(id, rec, allow, change, tries) {
   // A change made only if the note is still as expected (for example restoring a notebook only
   // brings back notes trashed with it, not ones trashed separately elsewhere).
   const ch = applicable(change, cur);
-  if (!Object.keys(ch).length) return;
+  if (!Object.keys(ch).filter(k => k !== '$if').length) return;
   const prev = {};
-  for (const [k, v] of Object.entries(ch)) { prev[k] = cur[k]; cur[k] = v; }
+  for (const [k, v] of Object.entries(ch)) if (k !== '$if') { prev[k] = cur[k]; cur[k] = v; }
   try { await persistAny(id, allow, ch, tries + 1); } catch (e) { Object.assign(cur, prev); throw e; }
 }
 
@@ -377,6 +377,10 @@ function applicable(change, cur) {
     if (change.$if && k in change.$if && cur[k] !== change.$if[k]) continue;
     out[k] = v;
   }
+  // Keep each kept field's condition, so a later conflict still respects it.
+  const cond = {};
+  for (const k of Object.keys(out)) if (change.$if && k in change.$if) cond[k] = change.$if[k];
+  if (Object.keys(cond).length) out.$if = cond;
   return out;
 }
 
@@ -385,14 +389,14 @@ export async function applyOuter(id, change, allow = false) {
   const cur = S.notes.get(id);
   if (!cur || !change) return;
   const ch = applicable(change, cur);
-  if (!Object.keys(ch).length) return;
+  if (!Object.keys(ch).filter(k => k !== '$if').length) return;
   const prev = {};
-  for (const [k, v] of Object.entries(ch)) { prev[k] = cur[k]; cur[k] = v; }
+  for (const [k, v] of Object.entries(ch)) if (k !== '$if') { prev[k] = cur[k]; cur[k] = v; }
   try { await persistAny(id, allow, ch); emit({ type: 'note', id }); }
   catch (e) {
     Object.assign(cur, prev);
     console.warn('Could not re-apply', id, e);
-    emit({ type: 'error', message: e.locked ? e.message
+    emit({ type: 'error', message: e.locked ? `A change to “${noteTitle(id)}” was not kept: ${e.message}`
       : `A change to “${noteTitle(id)}” could not be kept, because the note was changed on another device at the same time. Please make it again.` });
   }
 }
