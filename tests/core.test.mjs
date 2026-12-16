@@ -1,0 +1,87 @@
+// Node tests for the pure parts: search and encryption. Run: node tests/core.test.mjs
+import assert from 'node:assert/strict';
+import { SearchIndex, parseQuery, stem, hashtags } from '../js/search.js';
+import * as C from '../js/crypto.js';
+
+let passed = 0;
+const t = async (name, fn) => { await fn(); passed++; console.log('ok -', name); };
+
+await t('stemming', () => {
+  assert.equal(stem('meetings'), 'meet');
+  assert.equal(stem('meeting'), 'meet');
+  assert.equal(stem('planned'), 'plan');
+  assert.equal(stem('policies'), 'policy');
+  assert.equal(stem('class'), 'class');
+});
+
+await t('query parsing', () => {
+  const q = parseQuery('budget "board paper" -draft #finance in:work has:image is:pinned after:2026-01-01 type:pdf');
+  assert.deepEqual(q.terms.map(x => x.t), ['budget', 'board', 'paper']);
+  assert.deepEqual(q.phrases, ['board paper']);
+  assert.deepEqual(q.not.map(x => x.t), ['draft']);
+  assert.deepEqual(q.tags, ['finance']);
+  assert.deepEqual(q.notebooks, ['work']);
+  assert.deepEqual(q.has, ['image']);
+  assert.deepEqual(q.is, ['pinned']);
+  assert.deepEqual(q.types, ['pdf']);
+  assert.ok(q.after > Date.parse('2026-01-01'));
+  assert.deepEqual(parseQuery('http://x.com').terms.map(x => x.t), ['http', 'x', 'com']);
+});
+
+await t('hashtags', () => assert.deepEqual(hashtags('Call #Client-A about #budget2026, not a#b'), ['client-a', 'budget2026']));
+
+await t('search ranks, stems, prefixes, typos, phrases, exclusions and image text', () => {
+  const ix = new SearchIndex();
+  ix.add({ id: 'a', title: 'Board meeting notes', tags: ['work'], body: 'Discussed the quarterly budget and hiring plan.', atts: [] });
+  ix.add({ id: 'b', title: 'Shopping', tags: [], body: 'Milk, bread, budget for groceries', atts: [] });
+  ix.add({ id: 'c', title: 'Whiteboard photo', tags: [], body: '', atts: [{ id: 'f1', name: 'IMG_2041.jpg', type: 'image/jpeg', text: 'Roadmap: launch assessment portal in March' }] });
+  ix.add({ id: 'd', title: 'Draft budget', tags: [], body: 'draft only', atts: [] });
+  const all = () => true;
+  let r = ix.search(parseQuery('meetings'), all);
+  assert.deepEqual(r.results.map(x => x.id), ['a']);
+  r = ix.search(parseQuery('budg'), all);
+  assert.deepEqual(new Set(r.results.map(x => x.id)), new Set(['a', 'b', 'd']));
+  r = ix.search(parseQuery('budget -draft'), all);
+  assert.deepEqual(new Set(r.results.map(x => x.id)), new Set(['a', 'b']));
+  r = ix.search(parseQuery('roadmap portal'), all);
+  assert.deepEqual(r.results.map(x => x.id), ['c']);
+  assert.deepEqual(r.results[0].matchedAtts, ['f1']);
+  r = ix.search(parseQuery('asessment'), all); // typo
+  assert.deepEqual(r.results.map(x => x.id), ['c']);
+  r = ix.search(parseQuery('"hiring plan"'), all);
+  assert.deepEqual(r.results.map(x => x.id), ['a']);
+  r = ix.search(parseQuery('"plan hiring"'), all);
+  assert.equal(r.results.length, 0);
+  r = ix.search(parseQuery('budget board'), all);
+  assert.equal(r.results[0].id, 'a');
+  r = ix.search(parseQuery('budget'), id => id !== 'a');
+  assert.ok(!r.results.some(x => x.id === 'a'));
+  r = ix.search(parseQuery('budget zebra'), all);
+  assert.ok(r.partial && r.results.length > 0);
+  ix.remove('a');
+  r = ix.search(parseQuery('meeting'), all);
+  assert.equal(r.results.length, 0);
+  assert.equal(ix.post.has('meet'), false);
+  const h = SearchIndex.highlight('We met for the meetings today', new Set(['meet', 'meetings']));
+  assert.deepEqual(h.segs.filter(s => s.hit).map(s => s.text), ['meetings']);
+});
+
+await t('encryption round trip, wrong password, tamper and swap detection', async () => {
+  const { lock, key } = await C.createLock('correct horse battery', 'horse');
+  assert.equal(lock.iter, 600000);
+  assert.ok(!JSON.stringify(lock).includes('correct horse'));
+  assert.equal(await C.openLock(lock, 'wrong password'), null);
+  const k2 = await C.openLock(lock, 'correct horse battery');
+  assert.ok(k2);
+  const enc = await C.encJSON(key, { title: 'Secret', html: '<p>x</p>' }, 'note:n1');
+  assert.deepEqual(await C.decJSON(k2, enc, 'note:n1'), { title: 'Secret', html: '<p>x</p>' });
+  await assert.rejects(C.decJSON(k2, enc, 'note:n2')); // moved into another note: refused
+  const bad = Buffer.from(enc, 'base64'); bad[20] ^= 1;
+  await assert.rejects(C.decJSON(k2, bad.toString('base64'), 'note:n1'));
+  const bytes = new Uint8Array([1, 2, 3, 250]);
+  const eb = await C.encBytes(key, bytes, 'file:f1');
+  assert.deepEqual(new Uint8Array(await C.decBytes(k2, eb, 'file:f1')), bytes);
+  await assert.rejects(C.deriveKey('x', new Uint8Array(16), 1000)); // tampered iteration count refused
+});
+
+console.log(`\n${passed} tests passed`);

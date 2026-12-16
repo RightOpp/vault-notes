@@ -1,0 +1,91 @@
+# Vault Notes
+
+A notes app in the spirit of UpNote, for PCs and phones, that syncs through your own Dropbox.
+
+- **Notebooks inside notebooks**, notes, pinning, sorting, Trash with restore.
+- **Rich text**: headings, bold/italic/underline/strikethrough, highlight, bulleted, numbered and checklist lists, quotes, code blocks, tables, links, dividers. Typing `# `, `## `, `- `, `1. `, `[] ` or `> ` at the start of a line formats it.
+- **Pictures and attachments**: paste a screenshot, drag files in, or use the picture and paper-clip buttons (on a phone the picture button offers the camera). Up to 100 MB a file.
+- **Tags**: add them under the title, or type `#tag` anywhere in a note.
+- **Passwords**: lock a whole notebook (and everything inside it) or a single note. Locked content is encrypted on the device before it is saved or synced.
+- **Search**: finds words in titles, text, tags, file names and the text inside pictures and PDFs (read on the device). It copes with word endings (meeting / meetings), finds words as you type them, and forgives small typos. Results show the matching words highlighted, with tabs for notes, pictures and files.
+- **Works offline**; changes sync when the connection returns. Install it on a phone's home screen like an app.
+
+## How search works
+
+Type words to find notes containing all of them. More:
+
+| Type | Finds |
+|---|---|
+| `"board paper"` | that exact phrase |
+| `-draft` | leaves out notes with "draft" |
+| `#finance` or `tag:finance` | notes with that tag |
+| `in:health` | notes in a notebook whose name contains "health" (and the notebooks inside it) |
+| `has:image` `has:file` `has:pdf` `has:checklist` `has:link` | notes with those things |
+| `is:pinned` `is:locked` `is:trash` | pinned, password-protected, or deleted notes |
+| `after:2026-01-01` `before:2026-12-31` | notes last edited in that range |
+| `type:docx` | notes with an attachment of that file type |
+
+The **?** button beside the search box lists these and your recent searches. Locked notes are searched only while unlocked; the list tells you how many were left out.
+
+## How the passwords protect notes
+
+- Locking uses AES-256-GCM encryption with a key made from your password (PBKDF2-SHA256, 600,000 rounds). The password itself is never stored or sent anywhere.
+- **A forgotten password cannot be recovered**, by this app, by Dropbox, or by anyone. Use the optional hint, and keep the password somewhere safe.
+- Encrypted: the note's title, text, tags, attachment names, the text read from its pictures, and the attachment files themselves.
+- Not encrypted (needed to show the lists): notebook names, the password hint, when each note was created and edited, whether it is pinned or in the Trash, and the number and size of its attachments.
+- Open notebooks lock again after 5 minutes without use, and when the app has been in the background for more than a minute (both adjustable in Settings). The padlock at the top of the sidebar locks everything at once (Ctrl+Shift+L).
+- **Lock a notebook before you put sensitive notes in it.** Dropbox keeps earlier versions and deleted files for a while (how long depends on your Dropbox plan). A note written in clear and locked later may still have a clear copy in that history until it expires, or until you permanently delete it from Dropbox's "Deleted files" page.
+
+## Setting it up (once)
+
+### 1. Put the app on a web address
+
+A phone can only install the app from a secure (https) address. Any static hosting works; the app is just these files and has no server code. Options:
+
+- **GitHub Pages**: push this folder to a GitHub repository and turn on Pages (free for public repositories; a paid plan for private ones). The code holds no notes or keys, so a public repository is safe.
+- **Netlify** or **Cloudflare Pages**: drag this folder into their dashboard.
+
+Note the final address, for example `https://example.github.io/vault-notes/`.
+
+### 2. Create a Dropbox app (5 minutes)
+
+1. Go to <https://www.dropbox.com/developers/apps> and choose **Create app**.
+2. Choose **Scoped access**, then **App folder** (the app can then see only its own folder, `Apps/<app name>`, never the rest of your Dropbox). Give it a unique name.
+3. On the **Permissions** tab tick `files.metadata.read`, `files.metadata.write`, `files.content.read` and `files.content.write`, then **Submit**.
+4. On the **Settings** tab, under **OAuth 2 › Redirect URIs**, add the exact address from step 1 (with the trailing `/`). Leave **Allow public clients (Implicit Grant & PKCE)** set to *Allow*.
+5. Copy the **App key** (it is public, not a secret). Either put it in `js/config.js` before hosting, or paste it into Settings on each device.
+
+### 3. On each device
+
+1. Open the address. On an iPhone use Safari, tap Share › **Add to Home Screen**. On Android, Chrome's menu › **Install app**. On a PC, Chrome or Edge offers **Install** in the address bar.
+2. Open **Settings** (gear, bottom left) › **Connect Dropbox**, and sign in.
+3. Notes appear on every connected device within a minute; changes sync in the background.
+
+Locked notebooks need their password once on each device (and again after they auto-lock).
+
+## Good to know
+
+- If the same note is changed on two devices while both are offline, neither change is lost: the other version appears beside it as "(conflict copy)".
+- Text reading (OCR) is English only and runs on the device. The first time, it loads about 7 MB of reading software, which is then kept for offline use. Turn it off in Settings if you prefer.
+- **Settings › Free up space** removes downloaded attachments from a phone; they download again when opened.
+- **Settings › Disconnect** can also wipe all notes from that device (for a lost or shared device). Notes stay safe in Dropbox.
+- iPhones may clear storage for websites not used for weeks; installing to the home screen avoids this, and Dropbox always holds the full copy.
+- Each note can be exported as HTML (with its pictures) or Markdown, or printed, from the ••• menu.
+
+## Keyboard shortcuts
+
+| Keys | Action |
+|---|---|
+| Ctrl+K | Search (inside a note: add a link) |
+| Alt+N | New note |
+| Ctrl+Shift+L | Lock everything |
+| Ctrl+B / I / U | Bold / italic / underline |
+| Tab / Shift+Tab | Indent / outdent a list item |
+
+## For developers
+
+- No build step and no external services other than Dropbox. Plain ES modules: `js/vault.js` (data model and locks), `js/sync.js` (two-way sync with conflict handling), `js/crypto.js`, `js/search.js` (index and query language), `js/editor.js`, `js/app.js` (views), `js/ocr.js`.
+- Data in Dropbox: `locks/<id>.json` (salt, check value, hint), `notebooks/<id>.json`, `notes/<id>.json`, `files/<id>` (attachment bytes, encrypted when locked).
+- Tests: `node tests/core.test.mjs` (search and encryption).
+- Try it without Dropbox: serve the folder (`python -m http.server 8765`) and open `http://localhost:8765/?mock=1&device=a`. A second tab with `device=b` acts as a second device sharing the same simulated Dropbox.
+- Third-party code in `vendor/`: Tesseract.js 5.1.1 and tesseract.js-core (Apache-2.0), English language data (Apache-2.0 data, MIT packaging), pdf.js 4.10.38 (Apache-2.0). Licences are in each folder.
