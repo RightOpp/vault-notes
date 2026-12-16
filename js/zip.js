@@ -71,13 +71,14 @@ export class ZipWriter {
     h.setUint32(22, bytes.length, true);
     h.setUint16(26, nm.length, true);
     h.setUint16(28, 0, true);
-    this.parts.push(new Uint8Array(h.buffer), nm, bytes);
+    // Each file is kept as a Blob, which the browser may hold on disk rather than in memory.
+    this.parts.push(new Uint8Array(h.buffer), nm, new Blob([bytes]));
     this.dir.push({ nm, crc, size: bytes.length, offset: this.offset });
     this.offset += 30 + nm.length + bytes.length;
     return name;
   }
 
-  // The finished zip as a list of Uint8Array pieces (wrap in a Blob to save it).
+  // The finished zip as a list of pieces (Uint8Array or Blob; wrap in a Blob to save it).
   finish() {
     if (this.dir.length > 0xffff) throw new Error('This backup has more than 65,535 files, which the zip format used here cannot hold.');
     const start = this.offset;

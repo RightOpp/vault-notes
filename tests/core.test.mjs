@@ -104,7 +104,7 @@ await t('backup zip: valid, UTF-8 names, unique names, CRC checked by a separate
   assert.equal(z.add('Backup/Notes/Café/plan.MD', 'third'), 'Backup/Notes/Café/plan (3).MD');
   z.add('Backup/Notes/Café/Plan files/pic.png', new Uint8Array([137, 80, 78, 71, 0, 255]));
   z.add(md, '# Plan ✓\n', true);
-  const out = Buffer.concat(z.finish().map(u => Buffer.from(u)));
+  const out = Buffer.from(await new Blob(z.finish()).arrayBuffer());
   const fs = await import('node:fs'), os = await import('node:os'), path = await import('node:path'), cp = await import('node:child_process');
   const f = path.join(os.tmpdir(), 'vn-zip-test.zip');
   fs.writeFileSync(f, out);

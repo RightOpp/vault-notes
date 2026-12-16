@@ -84,9 +84,10 @@ Locked notebooks need their password once on each device (and again after they a
 Settings › Backup › **Back up everything…** saves one zip file, named `Vault Notes backup YYYY-MM-DD.zip`, to this device. It needs no app to read:
 
 - Each readable note is a Markdown (`.md`) file in folders named after its notebooks (Trash in a `Trash` folder), starting with its title, tags and dates. Its pictures and attachments are in a folder beside it with the same name ending in ` files`, and the note links to them.
-- Notes that are locked on this device are copied exactly as stored in Dropbox, still encrypted, under `Locked notes (encrypted)`. Unlock first if you want them readable in the backup; the app warns you when anything is unlocked, because those notes are then saved without their password.
-- Attachments not yet on this device are downloaded from Dropbox first. Anything that could not be included is listed in `README.txt` inside the backup.
-- A backup must stay under 4 GB.
+- Notes that are locked on this device are copied as stored on this device, still encrypted, under `Locked notes (encrypted)`. Only Vault Notes can read them, with their passwords. Unlock first if you want them readable in the backup; the app warns you when anything is unlocked, because those notes are then saved without their password.
+- Attachments not yet on this device are downloaded from Dropbox for the backup and removed again afterwards. Anything that could not be included is listed in `README.txt` inside the backup.
+- Names are shortened so the backup unzips on Windows. Auto-lock waits until the backup finishes; keep the app open meanwhile.
+- The app shows the backup's size before it starts. Large backups (hundreds of megabytes) are best made on a computer rather than a phone. The format cannot go over 4 GB.
 
 ## Keyboard shortcuts
 
