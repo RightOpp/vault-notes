@@ -118,4 +118,17 @@ await t('backup zip: valid, UTF-8 names, unique names, CRC checked by a separate
   fs.unlinkSync(f);
 });
 
+await t('release: offline file list exists and version numbers match', async () => {
+  const fs = await import('node:fs'), url = await import('node:url'), path = await import('node:path');
+  const root = path.dirname(path.dirname(url.fileURLToPath(import.meta.url)));
+  const sw = fs.readFileSync(path.join(root, 'sw.js'), 'utf8'), app = fs.readFileSync(path.join(root, 'js/app.js'), 'utf8');
+  const cache = /const CACHE = 'vault-notes-([0-9.]+)'/.exec(sw)[1], version = /const VERSION = '([0-9.]+)'/.exec(app)[1];
+  assert.equal(cache, version, 'sw.js CACHE and js/app.js VERSION must match');
+  for (const list of ['CORE', 'EXTRA']) {
+    const body = new RegExp(`const ${list} = \\[([\\s\\S]*?)\\];`).exec(sw)[1];
+    for (const [, f] of body.matchAll(/'\.\/([^']*)'/g)) if (f) assert.ok(fs.existsSync(path.join(root, f)), `${list} lists a missing file: ${f}`);
+  }
+  for (const f of fs.readdirSync(path.join(root, 'js'))) assert.ok(sw.includes(`'./js/${f}'`), `js/${f} is not in the offline file list (sw.js CORE)`);
+});
+
 console.log(`\n${passed} tests passed`);
