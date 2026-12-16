@@ -49,7 +49,7 @@ function lev(a, b, max) {
 const FILTER_KEYS = new Set(['tag', 'notebook', 'in', 'has', 'is', 'before', 'after', 'type']);
 
 export function parseQuery(str) {
-  const q = { terms: [], phrases: [], not: [], notPhrases: [], tags: [], notTags: [], notebooks: [], has: [], is: [], notIs: [], before: null, after: null, types: [], raw: str || '' };
+  const q = { terms: [], phrases: [], not: [], notPhrases: [], tags: [], notTags: [], notebooks: [], notNotebooks: [], has: [], notHas: [], is: [], notIs: [], before: null, after: null, types: [], notTypes: [], raw: str || '' };
   const re = /(-)?(?:([a-z]+):)?(?:"([^"]*)"?|(\S+))/gi;
   let m;
   while ((m = re.exec(str || ''))) {
@@ -64,13 +64,14 @@ export function parseQuery(str) {
       const v = norm(val).trim();
       if (!v) continue;
       if (key === 'tag') (neg ? q.notTags : q.tags).push(v.replace(/^#/, ''));
-      else if (key === 'notebook' || key === 'in') q.notebooks.push(v);
-      else if (key === 'has') q.has.push(v);
+      else if (key === 'notebook' || key === 'in') (neg ? q.notNotebooks : q.notebooks).push(v);
+      else if (key === 'has') (neg ? q.notHas : q.has).push(v);
       else if (key === 'is') (neg ? q.notIs : q.is).push(v);
-      else if (key === 'type') q.types.push(v.replace(/^\./, ''));
-      else if (key === 'before' || key === 'after') {
-        const d = Date.parse(v);
-        if (!Number.isNaN(d)) q[key] = key === 'before' ? d : d + 86399999;
+      else if (key === 'type') (neg ? q.notTypes : q.types).push(v.replace(/^\./, ''));
+      else if ((key === 'before' || key === 'after') && !neg) {
+        // Both ends include the day named, in this device's time zone.
+        const d = parseDay(v);
+        if (d) q[key] = key === 'before' ? new Date(d.y, d.m - 1, d.d + 1).getTime() - 1 : new Date(d.y, d.m - 1, d.d).getTime();
       }
       continue;
     }
@@ -87,9 +88,21 @@ export function parseQuery(str) {
   return q;
 }
 
+// 2026-01-31 or 31/1/2026 (day first, as in Australia).
+export function parseDay(v) {
+  let m = /^(\d{4})-(\d{1,2})(?:-(\d{1,2}))?$/.exec(v);
+  let y, mo, d;
+  if (m) { y = +m[1]; mo = +m[2]; d = m[3] ? +m[3] : 1; }
+  else if ((m = /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/.exec(v))) { d = +m[1]; mo = +m[2]; y = +m[3]; }
+  else return null;
+  if (mo < 1 || mo > 12 || d < 1 || d > 31) return null;
+  return { y, m: mo, d };
+}
+
 export function isEmptyQuery(q) {
   return !q.terms.length && !q.phrases.length && !q.not.length && !q.notPhrases.length && !q.tags.length && !q.notTags.length &&
-    !q.notebooks.length && !q.has.length && !q.is.length && !q.notIs.length && q.before === null && q.after === null && !q.types.length;
+    !q.notebooks.length && !q.notNotebooks.length && !q.has.length && !q.notHas.length && !q.is.length && !q.notIs.length &&
+    q.before === null && q.after === null && !q.types.length && !q.notTypes.length;
 }
 export function hasTextQuery(q) { return q.terms.length > 0 || q.phrases.length > 0; }
 

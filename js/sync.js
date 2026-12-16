@@ -6,7 +6,7 @@ import { db } from './db.js';
 import * as V from './vault.js';
 
 const listeners = new Set();
-export const Sync = { remote: null, status: 'local', lastSync: 0, error: null, progress: null };
+export const Sync = { remote: null, status: 'local', lastSync: 0, error: null, progress: null, held: 0 };
 export function onSync(fn) { listeners.add(fn); return () => listeners.delete(fn); }
 function emit() { for (const f of listeners) { try { f(Sync); } catch (e) { console.error(e); } } }
 
@@ -40,8 +40,9 @@ export function run() {
     Sync.status = 'syncing'; Sync.error = null; emit();
     try {
       await pull();
-      await push();
+      // Encrypt anything that has to be encrypted (a notebook locked elsewhere) before uploading.
       await V.reconcile();
+      await push();
       Sync.lastSync = Date.now();
       Sync.status = (await pendingCount()) ? 'pending' : 'ok';
     } catch (e) {
@@ -56,6 +57,12 @@ export function run() {
     }
   })();
   return running;
+}
+
+// Resolves when no sync is running (used before disconnecting).
+export async function idle() {
+  clearTimeout(timer);
+  while (running) { again = false; await running.catch(() => {}); }
 }
 
 export async function pendingCount() {
@@ -77,15 +84,19 @@ async function pool(list, n, fn) {
 async function pull() {
   const R = Sync.remote;
   let cursor = await db.get('meta', 'cursor');
+  // A full listing (first sync, or after Dropbox reset the cursor) may come in several pages.
+  // Only when the last page is in can we tell what was deleted in Dropbox meanwhile.
+  let full = !cursor, seen = new Set();
   for (;;) {
     let res;
     try {
       res = cursor ? await R.listContinue(cursor) : await R.listAll();
     } catch (e) {
-      if (e.reset && cursor) { cursor = null; continue; }
+      if (e.reset && cursor && !full) { cursor = null; full = true; seen = new Set(); continue; }
       throw e;
     }
     const entries = res.entries.filter(e => V.parsePath(e.path)).sort((a, b) => ORDER(a.path) - ORDER(b.path));
+    if (full) for (const e of res.entries) if (!e.deleted) seen.add(e.path);
     Sync.progress = { done: 0, total: entries.length }; emit();
     // Locks and notebooks first so notes can be placed and opened as they arrive.
     for (const group of [0, 1, 2, 3]) {
@@ -95,28 +106,56 @@ async function pull() {
         if (Sync.progress.done % 10 === 0) emit();
       });
     }
-    if (!cursor) await dropMissing(new Set(res.entries.map(e => e.path)), res.hasMore);
     cursor = res.cursor;
-    await db.put('meta', cursor, 'cursor');
-    if (!res.hasMore) break;
+    if (!res.hasMore) {
+      if (full) await dropMissing(seen);
+      await db.put('meta', cursor, 'cursor');
+      break;
+    }
+    if (!full) await db.put('meta', cursor, 'cursor');
   }
 }
 
-// After a full listing, anything we had uploaded before that is no longer in Dropbox was deleted there.
-let fullSeen = null;
-async function dropMissing(seen, more) {
-  fullSeen = fullSeen ? new Set([...fullSeen, ...seen]) : seen;
-  if (more) return;
-  const all = fullSeen; fullSeen = null;
-  for (const st of ['items', 'files']) {
-    for (const r of await db.all(st)) {
-      if (r.rev && !r.dirty && !all.has(r.path)) {
-        await db.del(st, r.path);
-        const pp = V.parsePath(r.path);
-        if (st === 'items' && pp) await V.applyRemote(pp.kind, pp.id, null);
-      }
-    }
+// After a full listing: anything uploaded before that is no longer in Dropbox was deleted there.
+async function dropMissing(seen) {
+  for (const r of await db.all('items')) {
+    if (!r.rev || seen.has(r.path)) continue;
+    if (r.dirty && !r.deleted) { await db.update('items', r.path, c => (c ? { ...c, rev: null } : undefined)); continue; }
+    await db.del('items', r.path);
+    const pp = V.parsePath(r.path);
+    if (pp && !r.deleted) await V.applyRemote(pp.kind, pp.id, null);
   }
+  for (const r of await db.all('files')) {
+    if (!r.rev || seen.has(r.path)) continue;
+    await remoteFileGone(r);
+  }
+}
+
+// A file was deleted in Dropbox. If a note here still uses it, upload it again; otherwise forget it.
+async function remoteFileGone(cur) {
+  const pp = V.parsePath(cur.path);
+  if (!cur.deleted && cur.blob && pp && V.isFileReferenced(pp.id)) {
+    await db.update('files', cur.path, c => (c ? { ...c, rev: null, dirty: true, deleted: false } : undefined));
+  } else {
+    await db.del('files', cur.path);
+  }
+}
+
+// Fetch one record from Dropbox and apply it, replacing whatever is here.
+async function takeFromRemote(p) {
+  const pp = V.parsePath(p);
+  let got;
+  try { got = await Sync.remote.download(p); } catch (e) {
+    if (!e.notFound) throw e;
+    await db.del('items', p);
+    await V.applyRemote(pp.kind, pp.id, null);
+    return;
+  }
+  let data = null;
+  try { data = JSON.parse(await got.blob.text()); } catch { /* unreadable */ }
+  if (!data || !V.validRecord(pp.kind, pp.id, data)) { await db.del('items', p); return; }
+  await db.update('items', p, c => ({ path: p, data, rev: got.rev, dirty: false, deleted: false, v: c ? c.v || 0 : 0 }));
+  await V.applyRemote(pp.kind, pp.id, data);
 }
 
 async function applyEntry(e) {
@@ -128,9 +167,10 @@ async function applyEntry(e) {
 
   if (e.deleted) {
     if (!cur) return;
+    if (isFile) { await remoteFileGone(cur); return; }
     if (cur.dirty && !cur.deleted) { await db.update(store, e.path, c => (c ? { ...c, rev: null } : undefined)); return; }
     await db.del(store, e.path);
-    if (!isFile) await V.applyRemote(pp.kind, pp.id, null);
+    await V.applyRemote(pp.kind, pp.id, null);
     return;
   }
   if (cur && cur.rev === e.rev) return;
@@ -191,12 +231,8 @@ async function resolveConflict(pp, local, remoteData, remoteRev) {
 
 async function push() {
   const R = Sync.remote;
-  for (const f of (await db.all('files')).filter(x => x.dirty)) {
-    if (f.deleted) {
-      if (f.rev) await R.remove(f.path);
-      await db.update('files', f.path, c => (c && c.deleted ? null : undefined));
-      continue;
-    }
+  // 1. New attachment files, so every note uploaded next can find its files.
+  for (const f of (await db.all('files')).filter(x => x.dirty && !x.deleted)) {
     if (!f.blob) continue;
     let rev;
     try { rev = (await R.upload(f.path, f.blob, null)).rev; } catch (e) {
@@ -206,13 +242,25 @@ async function push() {
     await db.update('files', f.path, c => (c && !c.deleted ? { ...c, rev, dirty: false } : undefined));
   }
 
+  // 2. Records.
+  let held = 0;
   const items = (await db.all('items')).filter(x => x.dirty).sort((a, b) => ORDER(a.path) - ORDER(b.path));
   for (const it of items) {
     if (it.deleted) {
-      if (it.rev) await R.remove(it.path);
+      if (it.rev) {
+        try { await R.remove(it.path, it.rev); } catch (e) {
+          if (!e.conflict) throw e;
+          // Changed on another device after we deleted it here: the change wins.
+          await takeFromRemote(it.path);
+          again = true;
+          continue;
+        }
+      }
       await db.update('items', it.path, c => (c && c.deleted && c.v === it.v ? null : undefined));
       continue;
     }
+    // Plain text whose notebook is now locked waits until it can be encrypted.
+    if (V.needsEncryption(it.data)) { held++; continue; }
     try {
       const { rev } = await R.upload(it.path, new Blob([JSON.stringify(it.data)], { type: 'application/json' }), it.rev);
       await db.update('items', it.path, c => (!c ? undefined : c.v === it.v ? { ...c, rev, dirty: false } : { ...c, rev }));
@@ -235,6 +283,20 @@ async function push() {
       await resolveConflict(pp, local, data, remote.rev);
       again = true;
     }
+  }
+  Sync.held = held;
+
+  // 3. Attachment deletions, last, and only if no note here uses the file any more.
+  for (const f of (await db.all('files')).filter(x => x.dirty && x.deleted)) {
+    const pp = V.parsePath(f.path);
+    if (pp && V.isFileReferenced(pp.id)) {
+      await db.update('files', f.path, c => (c ? { ...c, deleted: false, dirty: !c.rev } : undefined));
+      continue;
+    }
+    if (f.rev) {
+      try { await R.remove(f.path, null); } catch (e) { if (!e.conflict) throw e; }
+    }
+    await db.update('files', f.path, c => (c && c.deleted ? null : undefined));
   }
 }
 

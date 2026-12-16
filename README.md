@@ -22,8 +22,11 @@ Type words to find notes containing all of them. More:
 | `in:health` | notes in a notebook whose name contains "health" (and the notebooks inside it) |
 | `has:image` `has:file` `has:pdf` `has:checklist` `has:link` | notes with those things |
 | `is:pinned` `is:locked` `is:trash` | pinned, password-protected, or deleted notes |
-| `after:2026-01-01` `before:2026-12-31` | notes last edited in that range |
+| `after:2026-01-01` `before:31/12/2026` | notes last edited in that range; both days are included |
 | `type:docx` | notes with an attachment of that file type |
+| `-in:work` `-has:image` `-type:pdf` `-is:pinned` `-#draft` | a minus in front of a filter leaves those notes out |
+
+Searching while the Trash is open searches the Trash.
 
 The **?** button beside the search box lists these and your recent searches. Locked notes are searched only while unlocked; the list tells you how many were left out.
 
@@ -34,6 +37,8 @@ The **?** button beside the search box lists these and your recent searches. Loc
 - Encrypted: the note's title, text, tags, attachment names, the text read from its pictures, and the attachment files themselves.
 - Not encrypted (needed to show the lists): notebook names, the password hint, when each note was created and edited, whether it is pinned or in the Trash, and the number and size of its attachments.
 - Open notebooks lock again after 5 minutes without use, and when the app has been in the background for more than a minute (both adjustable in Settings). The padlock at the top of the sidebar locks everything at once (Ctrl+Shift+L).
+- Locking a notebook encrypts its attachments too, but only ones on that device or downloadable at the time. If you lock offline and an attachment has not been downloaded yet, the app says so, and encrypts it at the next sync; until then it stays unencrypted in Dropbox.
+- If someone changes the files in your Dropbox app folder (for example to remove a notebook's lock), notes already encrypted stay encrypted: the app only removes encryption when you do it on your device.
 - **Lock a notebook before you put sensitive notes in it.** Dropbox keeps earlier versions and deleted files for a while (how long depends on your Dropbox plan). A note written in clear and locked later may still have a clear copy in that history until it expires, or until you permanently delete it from Dropbox's "Deleted files" page.
 
 ## Setting it up (once)
@@ -65,10 +70,11 @@ Locked notebooks need their password once on each device (and again after they a
 
 ## Good to know
 
-- If the same note is changed on two devices while both are offline, neither change is lost: the other version appears beside it as "(conflict copy)".
+- If the same note is changed on two devices before they sync, neither change is lost: the other version appears beside it as "(conflict copy)". This includes a note you are typing in when a change to it arrives from another device. A note deleted on one device but edited on another is kept.
+- A note edited offline on one device after its notebook was locked on another waits on that device (it is not uploaded in plain text) until you unlock the notebook there. The sync button's tooltip says when this is happening.
 - Text reading (OCR) is English only and runs on the device. The first time, it loads about 7 MB of reading software, which is then kept for offline use. Turn it off in Settings if you prefer.
 - **Settings › Free up space** removes downloaded attachments from a phone; they download again when opened.
-- **Settings › Disconnect** can also wipe all notes from that device (for a lost or shared device). Notes stay safe in Dropbox.
+- **Settings › Disconnect** signs that device out of Dropbox and can also wipe all notes from it (for a lost or shared device). Notes stay safe in Dropbox.
 - iPhones may clear storage for websites not used for weeks; installing to the home screen avoids this, and Dropbox always holds the full copy.
 - Each note can be exported as HTML (with its pictures) or Markdown, or printed, from the ••• menu.
 

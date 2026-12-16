@@ -27,17 +27,28 @@ function tx(fn) {
 const fail = (msg, extra) => Object.assign(new Error(msg), extra);
 
 export class MockRemote {
-  constructor() { this.label = 'Simulated Dropbox'; }
+  // page: entries per page of a full listing (small values test multi-page listings).
+  constructor(page = 2000) { this.label = 'Simulated Dropbox'; this.page = page; }
 
-  async listAll() {
+  async listAll(from = 0, seqAt = null) {
     await sleep(30);
     return tx((E, M, done) => {
       const g = E.getAll(), s = M.get('seq');
-      g.onsuccess = () => { s.onsuccess = () => done({ entries: g.result.filter(e => !e.deleted).map(e => ({ path: e.path, rev: e.rev, size: e.size, deleted: false })), cursor: String(s.result || 0), hasMore: false }); };
+      g.onsuccess = () => {
+        s.onsuccess = () => {
+          const seq = seqAt == null ? s.result || 0 : seqAt;
+          const all = g.result.filter(e => !e.deleted && e.seq <= seq).sort((a, b) => (a.path < b.path ? -1 : 1));
+          const part = all.slice(from, from + this.page);
+          const more = from + this.page < all.length;
+          done({ entries: part.map(e => ({ path: e.path, rev: e.rev, size: e.size, deleted: false })), cursor: more ? `L${from + this.page}:${seq}` : String(seq), hasMore: more });
+        };
+      };
     });
   }
 
   async listContinue(cursor) {
+    const m = /^L(\d+):(\d+)$/.exec(cursor);
+    if (m) return this.listAll(Number(m[1]), Number(m[2]));
     await sleep(30);
     const c = Number(cursor) || 0;
     return tx((E, M, done) => {
@@ -78,12 +89,13 @@ export class MockRemote {
     });
   }
 
-  async remove(path) {
+  async remove(path, rev) {
     await sleep(20);
-    return tx((E, M, done) => {
+    return tx((E, M, done, abort) => {
       const g = E.get(path);
       g.onsuccess = () => {
         if (!g.result || g.result.deleted) { done(); return; }
+        if (rev && g.result.rev !== rev) { abort(fail('path_write/conflict', { conflict: true, status: 409 })); return; }
         const s = M.get('seq');
         s.onsuccess = () => { const seq = (s.result || 0) + 1; M.put(seq, 'seq'); E.put({ path, deleted: true, seq, rev: null, size: 0 }); done(); };
       };

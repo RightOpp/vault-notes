@@ -1,6 +1,6 @@
 // Node tests for the pure parts: search and encryption. Run: node tests/core.test.mjs
 import assert from 'node:assert/strict';
-import { SearchIndex, parseQuery, stem, hashtags } from '../js/search.js';
+import { SearchIndex, parseQuery, isEmptyQuery, stem, hashtags } from '../js/search.js';
 import * as C from '../js/crypto.js';
 
 let passed = 0;
@@ -24,7 +24,18 @@ await t('query parsing', () => {
   assert.deepEqual(q.has, ['image']);
   assert.deepEqual(q.is, ['pinned']);
   assert.deepEqual(q.types, ['pdf']);
-  assert.ok(q.after > Date.parse('2026-01-01'));
+  // Dates include the day named, in local time (audit finding, 16 Dec 2026).
+  assert.equal(q.after, new Date(2026, 0, 1).getTime());
+  const b = parseQuery('before:31/01/2026');
+  assert.equal(b.before, new Date(2026, 1, 1).getTime() - 1);
+  assert.equal(parseQuery('before:2026-01-31').before, b.before);
+  assert.equal(parseQuery('before:2026-13-01').before, null);
+  assert.equal(parseQuery('-after:2026-01-01').after, null);
+  // A leading minus works on every filter (audit finding, 16 Dec 2026).
+  const n = parseQuery('-in:work -has:image -type:pdf -is:pinned -#draft');
+  assert.deepEqual([n.notNotebooks, n.notHas, n.notTypes, n.notIs, n.notTags], [['work'], ['image'], ['pdf'], ['pinned'], ['draft']]);
+  assert.deepEqual([n.notebooks, n.has, n.types, n.is, n.tags], [[], [], [], [], []]);
+  assert.equal(isEmptyQuery(n), false);
   assert.deepEqual(parseQuery('http://x.com').terms.map(x => x.t), ['http', 'x', 'com']);
 });
 

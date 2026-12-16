@@ -53,7 +53,10 @@ export async function finishAuth() {
 
 async function apiError(res) {
   let summary = '';
-  try { const j = await res.json(); summary = j.error_summary || JSON.stringify(j.error || j); } catch { try { summary = await res.text(); } catch { /* none */ } }
+  try {
+    const t = await res.text();
+    try { const j = JSON.parse(t); summary = j.error_summary || j.error_description || JSON.stringify(j.error || j); } catch { summary = t.slice(0, 300); }
+  } catch { /* no body */ }
   const e = new Error(`Dropbox: ${summary || res.status}`);
   e.status = res.status;
   e.summary = summary;
@@ -70,7 +73,12 @@ export class DropboxRemote {
   async token() {
     if (this.auth.access && Date.now() < this.auth.exp - 60000) return this.auth.access;
     const res = await fetch(TOKEN, { method: 'POST', body: new URLSearchParams({ grant_type: 'refresh_token', refresh_token: this.auth.refresh, client_id: this.auth.appKey }) });
-    if (!res.ok) { const e = await apiError(res); e.auth = true; e.message = 'Dropbox sign-in has expired. Connect again in Settings.'; throw e; }
+    if (!res.ok) {
+      const e = await apiError(res);
+      // Only a refused refresh token means signing in again; a server or network hiccup is retried later.
+      if (res.status === 400 || res.status === 401) { e.auth = true; e.message = 'Dropbox sign-in has expired. Connect again in Settings.'; }
+      throw e;
+    }
     const j = await res.json();
     this.auth = { ...this.auth, access: j.access_token, exp: Date.now() + (j.expires_in || 14400) * 1000 };
     saveAuth(this.auth);
@@ -126,8 +134,18 @@ export class DropboxRemote {
     return { rev: j.rev };
   }
 
-  async remove(p) {
-    try { await this.rpc('files/delete_v2', { path: '/' + p }); } catch (e) { if (!e.notFound) throw e; }
+  // rev: delete only if the file is still that version; otherwise report a conflict.
+  async remove(p, rev) {
+    try { await this.rpc('files/delete_v2', rev ? { path: '/' + p, parent_rev: rev } : { path: '/' + p }); } catch (e) {
+      if (e.notFound) return;
+      if (rev && e.status === 409 && !/too_many/.test(e.summary)) e.conflict = true;
+      throw e;
+    }
+  }
+
+  // Sign this device out of Dropbox (the app's access is withdrawn, not just forgotten).
+  async revoke() {
+    try { await this.call(API + 'auth/token/revoke', { method: 'POST' }); } catch { /* offline: the token still expires */ }
   }
 
   async meta(p) { const j = await this.rpc('files/get_metadata', { path: '/' + p }); return { rev: j.rev }; }

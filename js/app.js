@@ -2,7 +2,7 @@
 
 import * as V from './vault.js';
 import { db, DEVICE } from './db.js';
-import { Sync, onSync, setRemote, schedule, run as runSync, fetchFile, forget, evictFiles, pendingCount } from './sync.js';
+import { Sync, onSync, setRemote, schedule, run as runSync, fetchFile, forget, evictFiles, pendingCount, idle as syncIdle } from './sync.js';
 import { DropboxRemote, beginAuth, finishAuth, loadAuth, clearAuth, redirectUri } from './remote-dropbox.js';
 import { MockRemote } from './remote-mock.js';
 import { SearchIndex, parseQuery, isEmptyQuery, hasTextQuery, norm } from './search.js';
@@ -13,7 +13,7 @@ import { svg, icon, iconBtn, toast, errorToast, menu, dialog, confirmDlg, prompt
 import { $, el, debounce, fmtDate, fmtSize, ago, settings, saveSettings, download, safeFileName, b64 } from './util.js';
 import { DROPBOX_APP_KEY } from './config.js';
 
-export const VERSION = '1.0.0';
+export const VERSION = '1.0.1';
 const MOCK = new URLSearchParams(location.search).get('mock') === '1';
 const isImage = t => /^image\/(png|jpe?g|gif|webp|bmp|avif)$/.test(t || '');
 
@@ -341,14 +341,27 @@ function renderGallery(box, items) {
 }
 
 function filterFor(q) {
-  const nbSets = q.notebooks.map(name => {
+  const nbSet = name => {
     const s = new Set();
     for (const nb of V.S.notebooks.values()) if (norm(nb.name).includes(name)) for (const id of V.descendants(nb.id)) s.add(id);
     return s;
-  });
+  };
+  const nbSets = q.notebooks.map(nbSet), notNbSets = q.notNotebooks.map(nbSet);
   const scope = A.scopeOnly && A.view.kind === 'notebook' ? V.descendants(A.view.id) : null;
   const scopeTag = A.scopeOnly && A.view.kind === 'tag' ? A.view.id : null;
-  const wantTrash = q.is.includes('trash') || (A.view.kind === 'trash' && A.scopeOnly);
+  // Searching from the Trash searches the Trash; elsewhere is:trash does.
+  const wantTrash = q.is.includes('trash') || (A.view.kind === 'trash' && !q.notIs.includes('trash'));
+  const hasIt = (h, d, p) => {
+    if (h === 'image' || h === 'images' || h === 'picture' || h === 'pictures') return d.atts.some(a => isImage(a.type));
+    if (h === 'file' || h === 'files') return d.atts.some(a => !isImage(a.type));
+    if (h === 'attachment' || h === 'attachments') return d.atts.length > 0;
+    if (h === 'pdf') return d.atts.some(a => /pdf/.test(a.type) || /\.pdf$/i.test(a.name));
+    if (h === 'checklist' || h === 'todo') return /class="checklist"/.test(p.html);
+    if (h === 'link' || h === 'links') return /href="https?:/.test(p.html);
+    if (h === 'text' || h === 'ocr') return d.atts.some(a => a.text);
+    return true; // unknown word: ignore
+  };
+  const typeIs = (a, t) => a.name.toLowerCase().endsWith('.' + t) || (a.type || '').includes(t);
   return id => {
     const r = V.S.notes.get(id);
     if (!r) return false;
@@ -359,23 +372,18 @@ function filterFor(q) {
     if (q.notIs.includes('locked') && V.protection(r)) return false;
     if (scope && !scope.has(r.notebookId)) return false;
     if (nbSets.some(s => !s.has(r.notebookId))) return false;
+    if (notNbSets.some(s => s.has(r.notebookId))) return false;
     if (q.before !== null && r.updated > q.before) return false;
     if (q.after !== null && r.updated < q.after) return false;
-    const d = index.docs.get(id);
+    const d = index.docs.get(id), p = V.S.plain.get(id);
+    if (!d || !p) return false;
     if (scopeTag && !d.tags.includes(scopeTag)) return false;
     if (q.tags.some(t => !d.tags.includes(t))) return false;
     if (q.notTags.some(t => d.tags.includes(t))) return false;
-    for (const h of q.has) {
-      const p = V.S.plain.get(id);
-      if (h === 'image' || h === 'images' || h === 'picture') { if (!d.atts.some(a => isImage(a.type))) return false; }
-      else if (h === 'file' || h === 'files') { if (!d.atts.some(a => !isImage(a.type))) return false; }
-      else if (h === 'attachment' || h === 'attachments') { if (!d.atts.length) return false; }
-      else if (h === 'pdf') { if (!d.atts.some(a => /pdf/.test(a.type) || /\.pdf$/i.test(a.name))) return false; }
-      else if (h === 'checklist' || h === 'todo') { if (!p.html.includes('checklist')) return false; }
-      else if (h === 'link' || h === 'links') { if (!/href="https?:/.test(p.html)) return false; }
-      else if (h === 'text' || h === 'ocr') { if (!d.atts.some(a => a.text)) return false; }
-    }
-    if (q.types.length && !d.atts.some(a => q.types.some(t => a.name.toLowerCase().endsWith('.' + t) || (a.type || '').includes(t)))) return false;
+    if (q.has.some(h => !hasIt(h, d, p))) return false;
+    if (q.notHas.some(h => hasIt(h, d, p))) return false;
+    if (q.types.length && !d.atts.some(a => q.types.some(t => typeIs(a, t)))) return false;
+    if (q.notTypes.length && d.atts.some(a => q.notTypes.some(t => typeIs(a, t)))) return false;
     return true;
   };
 }
@@ -650,16 +658,23 @@ async function unlockDlg(lid) {
   return !!v;
 }
 
+// Close menus, dialogs and picture viewers, which may show text from a note being locked.
+function closeOverlays() {
+  closeMenu();
+  for (const d of document.querySelectorAll('dialog')) {
+    if (d.classList.contains('lb')) { d.close(); d.remove(); } else d.dispatchEvent(new Event('cancel', { cancelable: true }));
+  }
+}
 async function lockNow(lid) {
   await editor.flush();
+  closeOverlays();
   V.lock(lid);
 }
 async function lockAllNow(reason) {
   if (!V.S.keys.size) return;
   await editor.flush();
+  closeOverlays();
   V.lockAll();
-  closeMenu();
-  for (const d of document.querySelectorAll('dialog.lb')) d.remove();
   if (reason) toast(reason);
 }
 
@@ -683,8 +698,10 @@ async function downloadAttachment(noteId, fid) {
 function showOcr(att) {
   const ta = el('textarea', { class: 'ocr-text', readonly: true, rows: 12 });
   ta.value = att.ocr || '';
-  dialog({ title: 'Text found in ' + att.name, intro: 'Read on this device so search can find it. It may contain mistakes.', body: ta, ok: 'Close', cancel: 'Copy',
-    wide: true }).then(v => { if (v === null) navigator.clipboard.writeText(att.ocr || '').then(() => toast('Copied.')).catch(() => {}); });
+  const copy = el('button', { type: 'button', class: 'btn small', text: 'Copy text',
+    onclick: () => navigator.clipboard.writeText(att.ocr || '').then(() => toast('Copied.')).catch(() => {}) });
+  dialog({ title: 'Text found in ' + att.name, intro: 'Read on this device so search can find it. It may contain mistakes.',
+    body: el('div', {}, ta, copy), ok: 'Close', cancel: null, wide: true });
 }
 
 function lightbox(noteId, fid) {
@@ -857,7 +874,8 @@ async function exportNote(id, fmt) {
 function recentSearches() { try { return JSON.parse(localStorage.getItem('vn.recent') || '[]'); } catch { return []; } }
 function rememberSearch(q) {
   q = q.trim();
-  if (!q) return;
+  // Searches made while something is unlocked are not kept: they may contain words from locked notes.
+  if (!q || V.S.keys.size) return;
   const r = [q, ...recentSearches().filter(x => x !== q)].slice(0, 8);
   localStorage.setItem('vn.recent', JSON.stringify(r));
 }
@@ -964,7 +982,11 @@ async function disconnect() {
     ok: 'Disconnect', danger: true,
   });
   if (!v) return;
+  const remote = Sync.remote;
+  setRemote(null);
+  await syncIdle();
   V.lockAll();
+  if (remote && remote.revoke) await remote.revoke();
   clearAuth();
   await forget();
   if (v.erase) {
@@ -973,13 +995,9 @@ async function disconnect() {
     location.replace(location.pathname);
     return;
   }
-  // Forget Dropbox revisions so a later connection (perhaps to another account) uploads cleanly.
-  for (const r of await db.all('items')) {
-    if (r.deleted) await db.del('items', r.path); else await db.put('items', { ...r, rev: null, dirty: true });
-  }
-  for (const r of await db.all('files')) {
-    if (r.deleted) await db.del('files', r.path); else await db.put('files', { ...r, rev: null, dirty: !!r.blob });
-  }
+  // Mark everything to be uploaded again at the next connection (which may be another account).
+  // Revisions and pending deletions are kept, so reconnecting to the same Dropbox loses nothing.
+  for (const r of await db.all('items')) if (!r.deleted) await db.put('items', { ...r, dirty: true });
   setRemote(null);
   toast('Disconnected. Notes stay on this device.');
 }
@@ -1002,8 +1020,12 @@ function updateStatus() {
   const b = $('#btnSync');
   b.dataset.state = Sync.status;
   $('#syncText').textContent = statusText() + (ocrQ.length ? ` · reading ${ocrQ.length}` : '');
-  b.title = Sync.error ? Sync.error.message : (Sync.lastSync ? 'Last synced ' + ago(Sync.lastSync) : '');
+  const held = Sync.held ? ` ${Sync.held} note${Sync.held === 1 ? '' : 's'} will upload once ${Sync.held === 1 ? 'its' : 'their'} locked notebook is unlocked here.` : '';
+  b.title = (Sync.error ? Sync.error.message : (Sync.lastSync ? 'Last synced ' + ago(Sync.lastSync) + '.' : '')) + held;
 }
+
+const deferredWarning = debounce(() => toast('Some attachments are not on this device yet, so they could not be encrypted. ' +
+  'They stay unencrypted in Dropbox until this device is online and syncs; leave the app open until it shows “Up to date”.', { error: true, ms: 10000 }), 300);
 
 // ---------- auto-lock ----------
 
@@ -1057,6 +1079,8 @@ function wire() {
 
   V.on(ev => {
     if (ev.type === 'reset') { rebuildIndex().then(render); return; }
+    if (ev.type === 'ids') { if (ev.id === A.noteId) editor.renameFiles(ev.map); return; }
+    if (ev.type === 'deferred') { deferredWarning(); return; }
     if (ev.type === 'note' || (ev.type === 'remote' && ev.kind === 'note')) {
       indexNote(ev.id);
       if (ev.type === 'remote' && ev.id === A.noteId) editor.remoteChanged();
@@ -1096,11 +1120,12 @@ async function init() {
     navigator.serviceWorker.register('sw.js').catch(e => console.warn('Service worker', e));
   }
   V.hooks.fetchFile = fetchFile;
+  V.hooks.beforeRemote = (id, d) => editor.beforeRemote(id, d);
   V.hooks.changed = () => schedule(1500);
   let justConnected = false;
   try { justConnected = await finishAuth(); } catch (e) { errorToast(e); }
   await V.load();
-  if (MOCK) setRemote(new MockRemote());
+  if (MOCK) setRemote(new MockRemote(Number(new URLSearchParams(location.search).get('mockpage')) || 2000));
   else { const auth = loadAuth(); if (auth) setRemote(new DropboxRemote(auth)); }
   updateStatus();
   if (justConnected) toast('Connected to Dropbox. Syncing your notes…', { ms: 5000 });

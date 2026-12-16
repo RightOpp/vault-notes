@@ -102,6 +102,13 @@ export class Editor {
   }
 
   renderLocked() {
+    // Clear the hidden editor too, so no text from the note stays in the page while it is locked.
+    this.saveSoon.cancel();
+    this.dirty = false;
+    this.title.value = '';
+    this.body.replaceChildren();
+    this.tagWrap.replaceChildren();
+    this.clearHighlight();
     const rec = V.S.notes.get(this.noteId);
     const lid = V.readLock(rec);
     const lock = V.S.locks.get(lid);
@@ -256,7 +263,7 @@ export class Editor {
     this.dirty = false;
     const id = this.noteId;
     try {
-      if (!V.isReadable(id)) return;
+      if (!V.isReadable(id)) { this.keepUnsaved(); return; }
       await V.saveNote(id, { title: this.title.value, html: this.serialize(), tags: this.tags() });
       if (this.noteId === id) this.renderHead();
     } catch (e) {
@@ -265,13 +272,45 @@ export class Editor {
     }
   }
 
+  // The note can no longer be saved (it was locked elsewhere): offer the typing on the clipboard.
+  keepUnsaved() {
+    const text = [this.title.value, this.body.innerText].filter(Boolean).join('\n\n');
+    if (!text.trim()) return;
+    toast('This note was locked before your last changes could be saved.', { error: true, ms: 15000,
+      action: { label: 'Copy them', run: () => navigator.clipboard.writeText(text).then(() => toast('Copied.')).catch(() => {}) } });
+  }
+
+  // Called before Dropbox's version of a note replaces ours. Unsaved typing in that note is kept
+  // as a copy, so neither version is lost.
+  async beforeRemote(id) {
+    if (id !== this.noteId || !this.dirty || !V.isReadable(id)) return;
+    this.saveSoon.cancel();
+    this.dirty = false;
+    try {
+      const copy = await V.forkNote(id, { title: this.title.value, html: this.serialize(), tags: this.tags() });
+      toast('This note was changed on another device. Your unsaved changes are in a copy.', { ms: 10000,
+        action: { label: 'Open the copy', run: () => this.app.openNote(copy) } });
+    } catch (e) { this.dirty = true; errorToast(e); }
+  }
+
   // Called when another device changed the open note.
   remoteChanged() {
     if (!this.noteId) return;
     if (!V.S.notes.has(this.noteId)) { this.open(null); return; }
-    if (!V.isReadable(this.noteId)) { this.renderLocked(); return; }
-    if (this.dirty || this.root.contains(document.activeElement)) { this.renderHead(); return; }
+    if (!V.isReadable(this.noteId)) { if (this.dirty) this.keepUnsaved(); this.renderLocked(); return; }
+    if (this.dirty) { // typed in the moment between the copy being made and the change arriving
+      const id = this.noteId;
+      this.beforeRemote(id).then(() => { if (this.noteId === id && !this.dirty && V.isReadable(id)) this.render(); });
+      return;
+    }
+    const top = this.scroll.scrollTop;
     this.render();
+    this.scroll.scrollTop = top;
+  }
+
+  // Attachments got new file ids after re-encryption.
+  renameFiles(map) {
+    for (const [o, n] of Object.entries(map)) for (const x of this.body.querySelectorAll(`[data-file="${o}"]`)) x.dataset.file = n;
   }
 
   // ---------- formatting ----------
@@ -474,8 +513,17 @@ export class Editor {
     if (html) {
       e.preventDefault();
       const doc = new DOMParser().parseFromString(html, 'text/html');
+      // Pictures and files copied from another note: copy them into this note under new ids.
+      const foreign = [];
+      for (const x of doc.querySelectorAll('[data-file]')) {
+        const fid = x.getAttribute('data-file');
+        if (V.attachment(this.noteId, fid)) { x.removeAttribute('src'); continue; }
+        const found = V.findAttachment(fid);
+        if (found && !foreign.some(f => f.att.id === fid)) foreign.push(found);
+        x.remove();
+      }
       const dataImgs = [...doc.querySelectorAll('img')].filter(i => /^data:image\/(png|jpe?g|gif|webp);base64,/.test(i.getAttribute('src') || ''));
-      const remote = doc.querySelectorAll('img').length - dataImgs.length;
+      const remote = doc.querySelectorAll('img:not([data-file])').length - dataImgs.length;
       for (const i of dataImgs) i.replaceWith(doc.createTextNode(''));
       document.execCommand('insertHTML', false, sanitize(doc.body.innerHTML));
       this.hydrate();
@@ -489,6 +537,10 @@ export class Editor {
           return new File([u], `pasted-${n + 1}.${type.split('/')[1]}`, { type });
         });
         this.insertFiles(files2);
+      }
+      if (foreign.length) {
+        Promise.all(foreign.map(async x => new File([await V.readAttachment(x.noteId, x.att.id)], x.att.name, { type: x.att.type })))
+          .then(fs => this.insertFiles(fs)).catch(errorToast);
       }
       if (remote) toast('Pictures from web pages are not copied. Save the picture, then attach it.');
     }

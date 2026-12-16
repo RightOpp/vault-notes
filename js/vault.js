@@ -25,9 +25,13 @@ export const S = {
   plain: new Map(),     // id -> {title, html, tags, atts} for every note that can be read now
   keys: new Map(),      // lid -> CryptoKey, only while unlocked
   urls: new Map(),      // file id -> object URL of the decrypted bytes
+  renamed: new Map(),   // old file id -> new file id, after an attachment was re-encrypted
+  rgen: new Map(),      // note id -> count of changes that arrived from Dropbox
 };
 
-export const hooks = { fetchFile: null, changed: () => {} };
+// beforeRemote(id, data) runs before a note from Dropbox replaces the local one, so the editor can
+// keep unsaved typing as a copy instead of losing it.
+export const hooks = { fetchFile: null, changed: () => {}, beforeRemote: null };
 
 const listeners = new Set();
 export function on(fn) { listeners.add(fn); return () => listeners.delete(fn); }
@@ -48,10 +52,15 @@ export function parsePath(p) {
   return m ? { kind: 'file', id: m[1] } : null;
 }
 
+const ID = /^[a-z0-9_-]{1,64}$/;
+const optId = v => v == null || (typeof v === 'string' && ID.test(v));
 export function validRecord(kind, id, d) {
   if (!d || typeof d !== 'object' || d.id !== id || d.type !== kind) return false;
-  if (kind === 'note') return typeof d.notebookId === 'string' && Array.isArray(d.files) && (!d.lid || typeof d.enc === 'string');
-  if (kind === 'notebook') return typeof d.name === 'string';
+  if (kind === 'note') {
+    return typeof d.notebookId === 'string' && optId(d.lid) && optId(d.ownLid) && (!d.lid || typeof d.enc === 'string') &&
+      Array.isArray(d.files) && d.files.every(f => f && typeof f === 'object' && typeof f.id === 'string' && ID.test(f.id) && optId(f.lid));
+  }
+  if (kind === 'notebook') return typeof d.name === 'string' && optId(d.lid) && optId(d.parentId);
   if (kind === 'lock') return typeof d.salt === 'string' && typeof d.check === 'string' && Number.isInteger(d.iter);
   return false;
 }
@@ -62,14 +71,18 @@ function plainOf(d) {
   return {
     title: str(d.title), html: str(d.html),
     tags: arr(d.tags).filter(t => typeof t === 'string'),
-    atts: arr(d.atts).filter(a => a && typeof a.id === 'string').map(a => ({ ...a })),
+    atts: arr(d.atts).filter(a => a && typeof a.id === 'string' && ID.test(a.id)).map(a => ({
+      ...a, name: str(a.name) || 'file', type: str(a.type), size: Number(a.size) || 0, ocr: str(a.ocr), ocrStatus: str(a.ocrStatus) || 'none',
+    })),
   };
 }
 
 // ---------- persistence ----------
 
-async function writeItem(p, data) {
-  await db.update('items', p, c => ({ path: p, data, rev: c ? c.rev : null, dirty: true, deleted: false, v: (c ? c.v || 0 : 0) + 1 }));
+// conflict: the record changed in Dropbox while this version was being prepared. Dropping the
+// revision makes the upload fail as a conflict, so sync keeps both versions instead of overwriting.
+async function writeItem(p, data, conflict = false) {
+  await db.update('items', p, c => ({ path: p, data, rev: conflict ? null : c ? c.rev : null, dirty: true, deleted: false, v: (c ? c.v || 0 : 0) + 1 }));
   hooks.changed();
 }
 async function deleteItem(p) {
@@ -81,11 +94,17 @@ async function putFile(id, bytes) {
   await db.put('files', { path: p, blob: new Blob([bytes]), rev: null, dirty: true, deleted: false, size: bytes.byteLength });
   hooks.changed();
 }
+export function isFileReferenced(fid) {
+  for (const r of S.notes.values()) if (r.files.some(f => f.id === fid)) return true;
+  return false;
+}
+// A file already in Dropbox is only marked for deletion; sync checks again that no note uses it
+// (including notes that arrive from other devices first) before deleting it there.
 async function deleteFileIfUnused(fid) {
-  for (const r of S.notes.values()) if (r.files.some(f => f.id === fid)) return;
+  if (isFileReferenced(fid)) return;
   const u = S.urls.get(fid);
   if (u) { URL.revokeObjectURL(u); S.urls.delete(fid); }
-  await db.update('files', path.file(fid), c => (!c ? undefined : c.rev ? { ...c, blob: null, deleted: true, dirty: true } : null));
+  await db.update('files', path.file(fid), c => (!c ? undefined : c.rev ? { ...c, deleted: true, dirty: true } : null));
   hooks.changed();
 }
 
@@ -119,6 +138,10 @@ export async function load() {
 
 // Called by sync when a record arrives from (or is deleted in) Dropbox.
 export async function applyRemote(kind, id, d) {
+  if (kind === 'note') {
+    if (hooks.beforeRemote) { try { await hooks.beforeRemote(id, d); } catch (e) { console.error('beforeRemote', e); } }
+    S.rgen.set(id, (S.rgen.get(id) || 0) + 1);
+  }
   if (!d) {
     if (kind === 'note') { S.notes.delete(id); S.plain.delete(id); }
     else if (kind === 'notebook') S.notebooks.delete(id);
@@ -162,6 +185,25 @@ export function descendants(nbId) {
 }
 const consistent = (r, t) => (r.lid || null) === t && r.files.every(f => (f.lid || null) === t);
 
+// The lock a note should be saved under now. Automatic saves never take a note out of encryption
+// (a notebook record changed or removed in Dropbox could otherwise unlock it silently): only a
+// change the person makes on this device (allow) can do that.
+function effTarget(rec, allow) {
+  const t = targetLid(rec);
+  if (!t && rec.lid && !allow) return rec.lid;
+  return t;
+}
+
+// Bring attachment ids in note HTML up to date after re-encryption gave files new ids.
+function applyRenames(html) {
+  if (!S.renamed.size || !html.includes('data-file')) return html;
+  return html.replace(/data-file="([a-z0-9_-]+)"/g, (m, f) => {
+    let x = f;
+    for (let i = 0; i < 20 && S.renamed.has(x); i++) x = S.renamed.get(x);
+    return `data-file="${x}"`;
+  });
+}
+
 export function isReadable(id) { return S.plain.has(id); }
 export function isUnlocked(lid) { return S.keys.has(lid); }
 export function noteTitle(id) {
@@ -179,13 +221,15 @@ export function readLock(rec) { return rec.lid || null; }
 
 // ---------- notes ----------
 
-async function persistNote(id) {
+async function persistNote(id, allow = false) {
   const rec = S.notes.get(id), p = S.plain.get(id);
   if (!rec || !p) throw new LockedError(rec && rec.lid);
-  const target = targetLid(rec);
+  const gen = S.rgen.get(id) || 0;
+  const target = effTarget(rec, allow);
   const key = target ? S.keys.get(target) : null;
   if (target && !key) throw new LockedError(target, 'Unlock the destination first.');
-  const files = [], drop = [];
+  const files = [], drop = [], map = {};
+  let deferred = 0;
   for (const a of p.atts) {
     const f = rec.files.find(x => x.id === a.id) || { id: a.id, lid: null };
     if ((f.lid || null) === target) { files.push({ id: f.id, lid: target }); continue; }
@@ -195,47 +239,66 @@ async function persistNote(id) {
       await putFile(nid, target ? await C.encBytes(key, bytes, 'file:' + nid) : bytes);
       const u = S.urls.get(a.id);
       if (u) { S.urls.delete(a.id); S.urls.set(nid, u); }
-      p.html = p.html.split(`data-file="${a.id}"`).join(`data-file="${nid}"`);
+      map[a.id] = nid;
+      S.renamed.set(a.id, nid);
       drop.push(a.id);
       a.id = nid;
       files.push({ id: nid, lid: target });
     } catch (e) {
+      // Not on this device and Dropbox not reachable: keep the old copy and try again at the next sync.
       console.warn('Attachment re-encryption deferred', e);
+      deferred++;
       files.push({ id: f.id, lid: f.lid || null });
     }
   }
+  for (const [o, n] of Object.entries(map)) p.html = p.html.split(`data-file="${o}"`).join(`data-file="${n}"`);
   const out = {
     id, type: 'note', notebookId: rec.notebookId, created: rec.created, updated: rec.updated,
     pinned: !!rec.pinned, trashed: rec.trashed || 0, ownLid: rec.ownLid || null, files, lid: target,
   };
   if (target) out.enc = await C.encJSON(key, p, 'note:' + id);
   else Object.assign(out, { title: p.title, html: p.html, tags: p.tags, atts: p.atts });
-  S.notes.set(id, out);
-  await writeItem(path.note(id), out);
+  // If Dropbox's version arrived while this one was being prepared, keep both (sync makes a copy).
+  const clash = (S.rgen.get(id) || 0) !== gen;
+  if (!clash) S.notes.set(id, out);
+  await writeItem(path.note(id), out, clash);
+  if (Object.keys(map).length) emit({ type: 'ids', id, map });
+  if (deferred && target) emit({ type: 'deferred', id, n: deferred });
   for (const fid of drop) await deleteFileIfUnused(fid);
   return out;
 }
 
 // Saves outer fields (pinned, trashed, notebook). Re-encrypts if the note can be read.
-async function persistAny(id) {
+async function persistAny(id, allow = false) {
+  const rec = S.notes.get(id);
   if (S.plain.has(id)) {
-    const rec = S.notes.get(id), t = targetLid(rec);
-    if (!t || S.keys.has(t)) return persistNote(id);
+    const t = effTarget(rec, allow);
+    if (!t || S.keys.has(t)) return persistNote(id, allow);
     if (!rec.lid) throw new LockedError(t, 'Unlock the destination first.');
+  } else if (allow && rec.lid && !targetLid(rec)) {
+    throw new LockedError(rec.lid, 'Unlock this note first.');
   }
-  await writeItem(path.note(id), S.notes.get(id));
+  await writeItem(path.note(id), rec);
 }
 
 // Re-encrypt notes whose lock changed (after a move, lock change or unlock). Skips what cannot be done yet.
-export async function reconcile() {
+// allow: ids of notes the person has just moved out of a lock on this device (see effTarget).
+export async function reconcile(allow = null) {
   let n = 0;
   for (const r of [...S.notes.values()]) {
     if (!S.plain.has(r.id)) continue;
-    const t = targetLid(r);
+    const ok = !!(allow && allow.has(r.id));
+    const t = effTarget(r, ok);
     if (consistent(r, t) || (t && !S.keys.has(t))) continue;
-    try { await persistNote(r.id); n++; emit({ type: 'note', id: r.id, quiet: true }); } catch (e) { console.warn('reconcile', r.id, e); }
+    try { await persistNote(r.id, ok); n++; emit({ type: 'note', id: r.id, quiet: true }); } catch (e) { console.warn('reconcile', r.id, e); }
   }
   return n;
+}
+
+// Notes still in plain text whose notebook has since been locked (for example on another device):
+// sync holds these back until they can be encrypted.
+export function needsEncryption(d) {
+  return !!(d && d.type === 'note' && !d.lid && targetLid(d));
 }
 
 export async function ensureInbox() {
@@ -263,6 +326,7 @@ export async function saveNote(id, { title, html, tags }) {
   if (!rec || !p) throw new LockedError(rec && rec.lid);
   let changed = false;
   if (title !== undefined && title !== p.title) { p.title = title; changed = true; }
+  if (html !== undefined) html = applyRenames(html);
   if (html !== undefined && html !== p.html) { p.html = html; changed = true; }
   if (tags !== undefined && JSON.stringify(tags) !== JSON.stringify(p.tags)) { p.tags = tags; changed = true; }
   // Attachments removed from the text are kept for 10 minutes (so undo works), then deleted.
@@ -293,7 +357,7 @@ export async function moveNote(id, nbId) {
   const rec = S.notes.get(id), old = rec.notebookId;
   if (old === nbId) return;
   rec.notebookId = nbId;
-  try { await persistAny(id); } catch (e) { rec.notebookId = old; throw e; }
+  try { await persistAny(id, true); } catch (e) { rec.notebookId = old; throw e; }
   emit({ type: 'note', id });
 }
 
@@ -349,9 +413,48 @@ export async function conflictCopy(d) {
   if (!c.lid) { delete c.aadId; c.title = (c.title || 'Untitled') + ' (conflict copy)'; }
   ingest('note', c);
   if (c.lid && S.keys.has(c.lid)) await decryptNote(c).catch(() => {});
-  await writeItem(path.note(id), c);
+  const p = S.plain.get(id), t = targetLid(c);
+  if (p && c.lid) p.title = (p.title || 'Untitled') + ' (conflict copy)';
+  // Re-encrypt when we can: an encrypted copy gets its own id inside the encryption, and a plain
+  // copy whose notebook is now locked must not go to Dropbox in plain text.
+  if (p && (c.lid || (t && S.keys.has(t)))) await persistNote(id);
+  else await writeItem(path.note(id), c);
   emit({ type: 'note', id });
   return id;
+}
+
+// Keep unsaved typing from the editor as a new note next to the original.
+export async function forkNote(id, { title, html, tags }) {
+  const rec = S.notes.get(id), cur = S.plain.get(id);
+  if (!rec || !cur) throw new LockedError(rec && rec.lid);
+  html = applyRenames(html || '');
+  const refd = new Set([...html.matchAll(/data-file="([a-z0-9_-]+)"/g)].map(m => m[1]));
+  const t = Date.now(), nid = uid();
+  const atts = cur.atts.filter(a => refd.has(a.id) && rec.files.some(f => f.id === a.id)).map(a => ({ ...a }));
+  const c = { id: nid, type: 'note', notebookId: rec.notebookId, created: t, updated: t, pinned: false, trashed: 0,
+    ownLid: rec.ownLid || null, lid: rec.lid || null, files: atts.map(a => ({ ...rec.files.find(f => f.id === a.id) })) };
+  S.notes.set(nid, c);
+  S.plain.set(nid, { title: (title || 'Untitled') + ' (conflict copy)', html, tags: tags || [], atts });
+  try { await persistNote(nid); }
+  catch (e) {
+    if (!e.locked) throw e;
+    // Its notebook is locked with a password not entered here: keep it under the note's own lock.
+    c.ownLid = rec.lid || null;
+    if (c.ownLid) await persistNote(nid);
+    else { const p = S.plain.get(nid); await writeItem(path.note(nid), { ...c, title: p.title, html: p.html, tags: p.tags, atts: p.atts }); }
+  }
+  emit({ type: 'note', id: nid, created: true });
+  return nid;
+}
+
+// Find an attachment by file id in any note that can be read (used when pasting between notes).
+export function findAttachment(fid) {
+  for (const [nid, p] of S.plain) {
+    const a = p.atts.find(x => x.id === fid);
+    const f = a && S.notes.get(nid) && S.notes.get(nid).files.find(x => x.id === fid);
+    if (a && f) return { noteId: nid, att: a, file: f };
+  }
+  return null;
 }
 
 export function mergeNotebook(l, r) {
@@ -371,7 +474,7 @@ export function ocrEligible(type, name) { return OCR_TYPES.test(type || '') || T
 
 export async function readFileBytes(fid, lid) {
   const r = await db.get('files', path.file(fid));
-  let blob = r && !r.deleted && r.blob;
+  let blob = r && r.blob;
   if (!blob) {
     if (!hooks.fetchFile) throw new Error('This attachment is not on this device yet. Connect to Dropbox to fetch it.');
     blob = await hooks.fetchFile(path.file(fid));
@@ -466,14 +569,20 @@ export async function renameNotebook(id, name) {
 // Apply a change to the notebook tree, then re-encrypt every readable note whose lock changed.
 // If a note would need a lock that is not unlocked, undo the change and report it.
 async function restructure(mutate, revert, save) {
+  const before = new Map([...S.notes.values()].map(r => [r.id, targetLid(r)]));
   mutate();
+  const changed = new Set();
   for (const r of S.notes.values()) {
-    if (!S.plain.has(r.id)) continue;
     const t = targetLid(r);
-    if (!consistent(r, t) && t && !S.keys.has(t)) { revert(); throw new LockedError(t, 'Unlock the destination first.'); }
+    if (t !== before.get(r.id)) changed.add(r.id);
+    if (!S.plain.has(r.id)) {
+      if (changed.has(r.id) && r.lid && !t) { revert(); throw new LockedError(r.lid, `${lockLabel(r.lid)} has locked notes in it. Unlock them first.`); }
+      continue;
+    }
+    if (!consistent(r, effTarget(r, changed.has(r.id))) && t && !S.keys.has(t)) { revert(); throw new LockedError(t, 'Unlock the destination first.'); }
   }
   await save();
-  await reconcile();
+  await reconcile(changed);
 }
 
 export async function moveNotebook(id, parentId) {
@@ -533,7 +642,7 @@ export async function setNoteLock(id, password, hint) {
   const lid = password ? await newLock(password, hint) : null;
   const old = rec.ownLid;
   rec.ownLid = lid;
-  try { await persistNote(id); } catch (e) { rec.ownLid = old; throw e; }
+  try { await persistNote(id, true); } catch (e) { rec.ownLid = old; throw e; }
   emit({ type: 'note', id });
 }
 
