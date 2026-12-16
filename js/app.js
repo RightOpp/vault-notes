@@ -1004,7 +1004,7 @@ async function backupRun() {
       ...(locked.length ? [
         `Locked notes (encrypted): ${locked.length} note${locked.length === 1 ? '' : 's'} locked on this device, copied as stored on this device and still encrypted.`,
         'Only Vault Notes can read them, with their passwords. For the record, the format is: AES-256-GCM (12-byte IV first),',
-        'with the key made from the password by PBKDF2-SHA256 using the salt and rounds in locks/; each note is bound to "note:<id>"',
+        'with the key made from the password by PBKDF2-SHA256 using the salt and rounds in locks/; each note is bound to "note:<aadId>" (or "note:<id>" if it has none)',
         'and each attachment to "file:<id>".',
       ] : ['Every note was readable when this backup was made.']),
       ...(open ? ['Warning: notes that were unlocked when this backup was made are saved readable here, without their password.'] : []),
