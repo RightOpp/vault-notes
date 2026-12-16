@@ -1292,13 +1292,26 @@ async function init() {
   wire();
   if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
   if ('serviceWorker' in navigator && (location.hostname !== 'localhost' || new URLSearchParams(location.search).get('sw') === '1')) {
-    // A new version takes over in the background; offer to switch to it now.
+    // A new version takes over in the background; a banner (which other messages cannot cover)
+    // offers to switch to it now.
     const hadController = !!navigator.serviceWorker.controller;
     navigator.serviceWorker.addEventListener('controllerchange', () => {
-      if (!hadController) return; // first install, nothing to switch from
-      toast('A new version of Vault Notes is ready.', { ms: 600000, action: { label: 'Reload', run: async () => { await editor.flush(); location.reload(); } } });
+      if (!hadController || document.getElementById('updateBar')) return; // first install: nothing to switch from
+      const bar = el('div', { id: 'updateBar', class: 'update-bar', role: 'status' },
+        el('span', { text: 'A new version of Vault Notes is ready.' }),
+        el('button', { class: 'btn primary', type: 'button', text: 'Reload', onclick: async () => {
+          try { await editor.flush(); location.reload(); } catch (e) { errorToast(e); }
+        } }));
+      document.body.append(bar);
     });
-    navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then(r => r.update()).catch(e => console.warn('Service worker', e));
+    navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then(reg => {
+      reg.update().catch(() => {});
+      // Phones often resume the app without restarting it: check again when it comes back into view.
+      let checked = Date.now();
+      document.addEventListener('visibilitychange', () => {
+        if (!document.hidden && Date.now() - checked > 5 * 60000) { checked = Date.now(); reg.update().catch(() => {}); }
+      });
+    }).catch(e => console.warn('Service worker', e));
   }
   V.hooks.fetchFile = fetchFile;
   V.hooks.beforeRemote = (id, d) => editor.beforeRemote(id, d);

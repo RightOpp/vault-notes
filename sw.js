@@ -37,7 +37,7 @@ self.addEventListener('fetch', e => {
     const c = await caches.open(CACHE);
     const key = req.mode === 'navigate' ? './index.html' : req;
     const hit = await c.match(key, { ignoreSearch: true });
-    const net = fetch(req.url, { cache: 'no-cache', credentials: 'same-origin' }).then(r => { if (r.ok && r.type === 'basic') c.put(key, r.clone()); return r; }).catch(() => null);
+    const net = fetch(req.url, { cache: 'no-cache', credentials: 'same-origin' }).then(r => { if (r.ok && r.type === 'basic' && !r.redirected) c.put(key, r.clone()); return r; }).catch(() => null);
     if (hit) { e.waitUntil(net); return hit; }
     return (await net) || new Response('Offline', { status: 503, headers: { 'Content-Type': 'text/plain' } });
   })());

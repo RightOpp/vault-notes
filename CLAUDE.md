@@ -4,7 +4,7 @@ BD's own notes app (UpNote-style). Live at https://rightopp.github.io/vault-note
 
 ## How changes are made (BD, 16 Dec 2026)
 - Never push to `main`: it publishes straight to the live app. Work on a branch, have a separate agent audit the change (BD's standing audit rule), fix the findings, then open a pull request for BD to merge.
-- Bump `VERSION` in `js/app.js` and `CACHE` in `sw.js` together in every change that touches app files, and list any new file in `sw.js` `CORE`, or installed copies keep the old version.
+- Bump `VERSION` in `js/app.js` and `CACHE` in `sw.js` together in every change that touches app files, and keep `sw.js` `CORE` exactly in step with the files (add new ones, remove deleted ones: one missing file blocks every update).
 - Run `node tests/core.test.mjs` and `node --check` on every file in `js/` before committing.
 - Test in a browser with the simulated Dropbox: serve the folder (`python -m http.server 8765`), open `http://localhost:8765/?mock=1&device=a` and `&device=b` for a second device; `&mockpage=N` lists in pages. Never test against BD's real Dropbox.
 

@@ -271,3 +271,7 @@ dialog.lb img { max-width: 94vw; max-height: 82vh; object-fit: contain; border-r
   .editor-pane, .ed-doc, .ed-scroll { display: block; overflow: visible; height: auto; padding: 0; }
   .ed-title { height: auto !important; }
 }
+
+/* New-version banner: stays until the person reloads */
+.update-bar{position:fixed;left:50%;transform:translateX(-50%);top:max(12px,env(safe-area-inset-top));z-index:60;display:flex;gap:12px;align-items:center;
+  background:var(--bg);color:var(--text);border:1px solid var(--line);border-radius:10px;padding:8px 10px 8px 14px;box-shadow:0 6px 24px rgba(0,0,0,.18);max-width:calc(100vw - 24px)}
