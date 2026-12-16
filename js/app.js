@@ -9,11 +9,12 @@ import { SearchIndex, parseQuery, isEmptyQuery, hasTextQuery, norm } from './sea
 import { htmlToText, sanitize } from './sanitize.js';
 import { Editor } from './editor.js';
 import { extractText } from './ocr.js';
+import { ZipWriter } from './zip.js';
 import { svg, icon, iconBtn, toast, errorToast, menu, dialog, confirmDlg, promptDlg, newPasswordDlg, closeMenu } from './ui.js';
 import { $, el, debounce, fmtDate, fmtSize, ago, settings, saveSettings, download, safeFileName, b64 } from './util.js';
 import { DROPBOX_APP_KEY } from './config.js';
 
-export const VERSION = '1.0.9';
+export const VERSION = '1.1.0';
 const MOCK = new URLSearchParams(location.search).get('mock') === '1';
 const isImage = t => /^image\/(png|jpe?g|gif|webp|bmp|avif)$/.test(t || '');
 
@@ -811,8 +812,9 @@ function toMarkdown(html) {
     if (t === 'S' || t === 'DEL' || t === 'STRIKE') return `~~${inner}~~`;
     if (t === 'CODE') return '`' + c.textContent + '`';
     if (t === 'BR') return '  \n';
-    if (t === 'A') return c.classList.contains('att') ? `[${c.textContent}]` : `[${inner}](${c.getAttribute('href') || ''})`;
-    if (t === 'IMG') return `![${c.getAttribute('alt') || 'image'}](${c.getAttribute('alt') || 'image'})`;
+    // data-bk: where a backup saved this attachment, relative to the note's file.
+    if (t === 'A') return c.classList.contains('att') ? (c.dataset.bk ? `[${c.textContent}](${c.dataset.bk})` : `[${c.textContent}]`) : `[${inner}](${c.getAttribute('href') || ''})`;
+    if (t === 'IMG') return c.dataset.bk ? `![${c.getAttribute('alt') || 'picture'}](${c.dataset.bk})` : `![${c.getAttribute('alt') || 'image'}](${c.getAttribute('alt') || 'image'})`;
     return inner;
   }).join('');
   const blk = (n, indent = '') => [...n.childNodes].map(c => {
@@ -870,6 +872,99 @@ async function exportNote(id, fmt) {
 <style>body{font:16px/1.6 system-ui,sans-serif;max-width:760px;margin:40px auto;padding:0 20px;color:#1d2430}img{max-width:100%}ul.checklist{list-style:none;padding-left:4px}ul.checklist li::before{content:"☐ "}ul.checklist li[data-checked=true]::before{content:"☑ "}ul.checklist li[data-checked=true]{text-decoration:line-through;color:#777}table{border-collapse:collapse}td,th{border:1px solid #ccc;padding:4px 8px}pre{background:#f4f5f7;padding:12px;overflow:auto}blockquote{border-left:3px solid #ccc;margin-left:0;padding-left:14px;color:#555}.img-small{max-width:240px}.img-medium{max-width:480px}</style></head>
 <body><h1>${esc(p.title || 'Untitled')}</h1>${p.tags.length ? '<p>' + p.tags.map(t => '#' + esc(t)).join(' ') + '</p>' : ''}${doc.body.innerHTML}</body></html>`;
   download(name + '.html', new Blob([out], { type: 'text/html' }));
+}
+
+// ---------- backup ----------
+
+function localDay(d = new Date()) {
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+// Every note and attachment in one zip: readable notes as Markdown files in their notebook folders,
+// with their attachments beside them; notes that are locked here are copied still encrypted.
+async function backupAll() {
+  const open = V.S.keys.size > 0;
+  const ok = await confirmDlg('Back up everything?',
+    'This saves every note and attachment into one zip file on this device. Attachments not on this device yet are downloaded from Dropbox first, which can take a while.'
+      + (open ? ' Notes you have unlocked are saved readable, without their password: keep the file somewhere safe, or lock everything first to keep them encrypted.' : ' Locked notes stay encrypted in the backup.'),
+    'Back up');
+  if (!ok) return;
+  await editor.flush();
+  const zip = new ZipWriter();
+  const root = `Vault Notes backup ${localDay()}`;
+  const seg = s => safeFileName(s).replace(/\s+/g, ' ').replace(/^\.+/, '_') || 'Untitled';
+  // A link Markdown readers follow: each folder or file name percent-encoded, brackets included.
+  const href = rel => rel.split('/').map(x => encodeURIComponent(x).replace(/[()]/g, c => '%' + c.charCodeAt(0).toString(16).toUpperCase())).join('/');
+  const folders = nbId => { const ch = V.nbChain(nbId).reverse(); return ch.length ? ch.map(n => seg(n.name)) : ['No notebook']; };
+  const missing = [], locked = [];
+  let readable = 0, files = 0;
+  const notes = [...V.S.notes.values()];
+  const progress = i => toast(`Backing up ${i} of ${notes.length} notes…`, { ms: 600000 });
+  progress(0);
+  try {
+    for (const [i, rec] of notes.entries()) {
+      progress(i + 1);
+      const p = V.S.plain.get(rec.id);
+      if (!p) { locked.push(rec); continue; }
+      const base = [root, rec.trashed ? 'Trash' : 'Notes', ...folders(rec.notebookId)].join('/');
+      const md = zip.reserve(`${base}/${seg(p.title || 'Untitled')}.md`);
+      const dir = md.replace(/\.md$/, '') + ' files';
+      const saved = new Map();
+      for (const a of p.atts) {
+        if (a.detached) continue;
+        try {
+          const name = zip.add(`${dir}/${seg(a.name || 'file')}`, new Uint8Array(await V.readAttachment(rec.id, a.id)));
+          saved.set(a.id, name.slice(base.length + 1));
+          files++;
+        } catch (e) { missing.push(`${p.title || 'Untitled'}: ${a.name || 'attachment'} (${e.message})`); }
+      }
+      const doc = new DOMParser().parseFromString('<body>' + sanitize(p.html) + '</body>', 'text/html');
+      for (const n of doc.querySelectorAll('img[data-file], a.att[data-file]')) {
+        const rel = saved.get(n.dataset.file);
+        if (rel) n.dataset.bk = href(rel);
+        else if (n.nodeName === 'IMG') n.setAttribute('alt', 'picture missing from backup');
+      }
+      const iso = v => (v ? new Date(v).toISOString() : '');
+      const head = ['---', `title: ${JSON.stringify(p.title || 'Untitled')}`, `tags: ${JSON.stringify(p.tags)}`,
+        `created: ${iso(rec.created)}`, `updated: ${iso(rec.updated)}`, `pinned: ${!!rec.pinned}`, '---', ''].join('\n');
+      zip.add(md, head + `# ${p.title || 'Untitled'}\n\n` + toMarkdown(doc.body.innerHTML), true);
+      readable++;
+    }
+    if (locked.length) {
+      const enc = `${root}/Locked notes (encrypted)`;
+      for (const rec of locked) {
+        const row = await db.get('items', V.path.note(rec.id));
+        zip.add(`${enc}/notes/${rec.id}.json`, JSON.stringify(row && row.data ? row.data : rec));
+        for (const f of rec.files || []) {
+          try { zip.add(`${enc}/files/${f.id}`, new Uint8Array(await V.readRawFile(f.id))); files++; }
+          catch (e) { missing.push(`Locked note ${rec.id}: attachment ${f.id} (${e.message})`); }
+        }
+      }
+      for (const l of V.S.locks.values()) zip.add(`${enc}/locks/${l.id}.json`, JSON.stringify(l));
+      for (const nb of V.S.notebooks.values()) zip.add(`${enc}/notebooks/${nb.id}.json`, JSON.stringify(nb));
+    }
+    zip.add(`${root}/README.txt`, [
+      `Vault Notes backup, made ${new Date().toLocaleString('en-AU')} (app version ${VERSION}).`,
+      '',
+      `Notes: ${readable} readable notes, in folders named after their notebooks. Each note is a Markdown (.md) file;`,
+      'its pictures and attachments are in the folder of the same name ending in " files".',
+      'Notes in the Trash are in the Trash folder.',
+      '',
+      locked.length
+        ? `Locked notes (encrypted): ${locked.length} note${locked.length === 1 ? '' : 's'} that ${locked.length === 1 ? 'was' : 'were'} locked on this device are copied exactly as stored in Dropbox, still encrypted. They can only be read with their passwords.`
+        : 'Every note was readable when this backup was made.',
+      ...(open ? ['Warning: notes that were unlocked when this backup was made are saved readable here, without their password.'] : []),
+      '',
+      missing.length ? `Not included (${missing.length}):\n` + missing.map(m => ' - ' + m).join('\n') : 'Every attachment was included.',
+      '',
+    ].join('\n'));
+    const parts = zip.finish();
+    download(`${root}.zip`, new Blob(parts, { type: 'application/zip' }));
+    toast(`Backup saved: ${readable} notes and ${files} attachments` + (locked.length ? `, plus ${locked.length} locked note${locked.length === 1 ? '' : 's'} still encrypted` : '') + '.'
+      + (missing.length ? ` ${missing.length} item${missing.length === 1 ? ' was' : 's were'} not available; see README.txt in the backup.` : ''), { ms: 12000, error: missing.length > 0 });
+  } catch (e) {
+    errorToast(e);
+  }
 }
 
 // ---------- search box ----------
@@ -971,6 +1066,9 @@ async function settingsDlg() {
           toast(`Removed ${r.n} downloaded attachment${r.n === 1 ? '' : 's'} (${fmtSize(r.bytes)}). They download again when opened.`);
         },
       })) : null),
+    sec('Backup',
+      el('p', { class: 'muted', text: 'Save every note and attachment into one zip file on this device, readable without this app. Locked notes stay encrypted unless you unlock them first.' }),
+      el('div', { class: 'row' }, el('button', { class: 'btn', type: 'button', text: 'Back up everything…', onclick: () => backupAll() }))),
     sec('About', el('p', { class: 'muted', text: `Vault Notes ${VERSION}${DEVICE ? ' · device profile ' + DEVICE : ''}. Open-source parts: Tesseract.js and pdf.js (Apache-2.0).` })),
   );
   await dialog({ title: 'Settings', body, ok: 'Done', cancel: null, wide: true });
@@ -1118,7 +1216,7 @@ function wire() {
 
 const app = {
   showPane, newNote, openNote, moveNoteDlg, noteLockMenu, unlock, pickFiles, enqueueOcr, lightbox, showOcr,
-  openAttachment, downloadAttachment, exportNote, copyNoteLink, restore, deleteForever, trash,
+  openAttachment, downloadAttachment, exportNote, backupAll, copyNoteLink, restore, deleteForever, trash,
   showTag: t => setView({ kind: 'tag', id: t }),
 };
 
