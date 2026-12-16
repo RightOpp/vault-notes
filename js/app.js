@@ -815,7 +815,7 @@ function toMarkdown(html) {
     if (t === 'CODE') return '`' + c.textContent + '`';
     if (t === 'BR') return '  \n';
     // data-bk: where a backup saved this attachment, relative to the note's file.
-    if (t === 'A') return c.classList.contains('att') ? (c.dataset.bk ? `[${mdText(c.textContent)}](${c.dataset.bk})` : `[${c.textContent}]`) : `[${inner}](${c.getAttribute('href') || ''})`;
+    if (t === 'A') return c.classList.contains('att') ? (c.dataset.bk ? `[${mdText(c.textContent)}](${c.dataset.bk})` : `[${mdText(c.textContent)}]`) : `[${inner}](${c.getAttribute('href') || ''})`;
     if (t === 'IMG') return c.dataset.bk ? `![${mdText(c.getAttribute('alt') || 'picture')}](${c.dataset.bk})` : `![${c.getAttribute('alt') || 'image'}](${c.getAttribute('alt') || 'image'})`;
     return inner;
   }).join('');
@@ -886,7 +886,7 @@ function localDay(d = new Date()) {
 // names ending in a dot or space, or names such as CON and NUL).
 const RESERVED = /^(con|prn|aux|nul|com[0-9]|lpt[0-9])(\.|$)/i;
 function bkName(s, max) {
-  let x = safeFileName(s).replace(/\s+/g, ' ').slice(0, max).replace(/^[.\s]+|[.\s]+$/g, '');
+  let x = [...safeFileName(s).replace(/\s+/g, ' ')].slice(0, max).join('').replace(/^[.\s]+|[.\s]+$/g, '');
   if (!x) x = 'Untitled';
   return RESERVED.test(x) ? '_' + x : x;
 }
@@ -899,13 +899,22 @@ function bkFileName(s) {
 const bkHref = rel => rel.split('/').map(x => encodeURIComponent(x).replace(/[()]/g, c => '%' + c.charCodeAt(0).toString(16).toUpperCase())).join('/');
 
 let backingUp = false; // auto-lock waits while a backup runs, so it is not half readable, half encrypted
+let backupAsked = false; // the confirm box is open (a second press is refused; auto-lock still runs)
 
 // Every note and attachment in one zip: readable notes as Markdown files in their notebook folders,
 // with their attachments beside them; notes that are locked here are copied still encrypted.
 async function backupAll() {
-  if (backingUp) { toast('A backup is already running.'); return; }
-  backingUp = true;
-  try { await backupRun(); } finally { lastActive = Date.now(); backingUp = false; }
+  if (backingUp || backupAsked) { toast('A backup is already running.'); return; }
+  backupAsked = true;
+  try { await backupRun(); } finally {
+    backupAsked = false;
+    if (backingUp) {
+      backingUp = false;
+      // Catch up on any lock that waited for the backup.
+      if (V.S.keys.size && A.set.lockOnHide && document.hidden) lockAllNow('Locked while the app was in the background.');
+      else if (V.S.keys.size && A.set.autoLockMin && Date.now() - lastActive > A.set.autoLockMin * 60000) lockAllNow('Locked after inactivity.');
+    }
+  }
 }
 
 async function backupRun() {
@@ -914,7 +923,7 @@ async function backupRun() {
   for (const rec of notes) {
     const p = V.S.plain.get(rec.id);
     entries += 1 + (rec.files || []).length;
-    for (const a of p ? p.atts : []) est += a.size || 0;
+    for (const a of p ? p.atts : []) if (!a.detached) est += a.size || 0;
     if (!p) for (const f of rec.files || []) { const r = await db.get('files', V.path.file(f.id)); est += (r && r.size) || 0; }
   }
   entries += V.S.locks.size + V.S.notebooks.size;
@@ -926,6 +935,7 @@ async function backupRun() {
       + (open ? ' Notes you have unlocked are saved readable, without their password: keep the file somewhere safe, or lock everything first to keep them encrypted.' : ' Locked notes stay encrypted in the backup.'),
     'Back up');
   if (!ok) return;
+  backingUp = true;
   await editor.flush();
   const zip = new ZipWriter();
   const root = `Vault Notes backup ${localDay()}`;
@@ -938,7 +948,6 @@ async function backupRun() {
   try {
     for (const [i, snap] of notes.entries()) {
       progress(i + 1);
-      lastActive = Date.now();
       const rec = V.S.notes.get(snap.id);
       if (!rec) continue; // deleted on another device meanwhile
       const p = V.S.plain.get(rec.id);
@@ -955,10 +964,10 @@ async function backupRun() {
       const saved = new Map();
       for (const a of p.atts) {
         if (a.detached) continue;
+        const was = await local(a.id);
+        if (!was) fetched.push(a.id);
         try {
-          const was = await local(a.id);
           const name = zip.add(`${dir}/${bkFileName(a.name)}`, new Uint8Array(await V.readAttachment(rec.id, a.id)));
-          if (!was) fetched.push(a.id);
           saved.set(a.id, name.slice(base.length + 1));
           files++;
         } catch (e) { missing.push(`${title}: ${a.name || 'attachment'} (${e.message})`); }
@@ -978,15 +987,13 @@ async function backupRun() {
     if (locked.length) {
       const enc = `${root}/Locked notes (encrypted)`;
       for (const rec of locked) {
-        lastActive = Date.now();
         const row = await db.get('items', V.path.note(rec.id));
-        if (!row || !row.data || !row.data.enc) continue; // nothing stored encrypted for it
+        if (!row || !row.data || !row.data.enc) { missing.push(`Locked note ${rec.id} (being changed or deleted; not stored encrypted yet)`); continue; }
         zip.add(`${enc}/notes/${rec.id}.json`, JSON.stringify(row.data));
         for (const f of rec.files || []) {
+          if (!(await local(f.id))) fetched.push(f.id);
           try {
-            const was = await local(f.id);
             zip.add(`${enc}/files/${f.id}`, new Uint8Array(await V.readRawFile(f.id)));
-            if (!was) fetched.push(f.id);
             files++;
           } catch (e) { missing.push(`Locked note ${rec.id}: attachment ${f.id} (${e.message})`); }
         }
