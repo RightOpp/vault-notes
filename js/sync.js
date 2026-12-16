@@ -122,7 +122,7 @@ async function dropMissing(seen) {
     if (!r.rev || seen.has(r.path)) continue;
     if (r.dirty && !r.deleted) { await db.update('items', r.path, c => (c ? { ...c, rev: null } : undefined)); continue; }
     const pp = V.parsePath(r.path);
-    if (pp) V.incoming(pp.kind, pp.id);
+    if (pp && !r.deleted) V.incoming(pp.kind, pp.id);
     await db.del('items', r.path);
     if (pp && !r.deleted) await V.applyRemote(pp.kind, pp.id, null);
   }
@@ -155,8 +155,7 @@ async function takeFromRemote(p) {
   let data = null;
   try { data = JSON.parse(await got.blob.text()); } catch { /* unreadable */ }
   if (!data || !V.validRecord(pp.kind, pp.id, data)) { await db.del('items', p); return; }
-  V.incoming(pp.kind, pp.id);
-  await db.update('items', p, c => ({ path: p, data, rev: got.rev, dirty: false, deleted: false, v: c ? c.v || 0 : 0 }));
+  await db.update('items', p, c => { V.incoming(pp.kind, pp.id); return { path: p, data, rev: got.rev, dirty: false, deleted: false, v: c ? c.v || 0 : 0 }; });
   await V.applyRemote(pp.kind, pp.id, data);
 }
 
@@ -207,8 +206,7 @@ const contentKey = d => JSON.stringify([d.title, d.html, d.tags, d.atts, d.enc, 
 async function resolveConflict(pp, local, remoteData, remoteRev) {
   const p = local.path;
   const takeRemote = async () => {
-    V.incoming(pp.kind, pp.id);
-    await db.update('items', p, c => ({ path: p, data: remoteData, rev: remoteRev, dirty: false, deleted: false, v: c ? c.v || 0 : 0 }));
+    await db.update('items', p, c => { V.incoming(pp.kind, pp.id); return { path: p, data: remoteData, rev: remoteRev, dirty: false, deleted: false, v: c ? c.v || 0 : 0 }; });
     await V.applyRemote(pp.kind, pp.id, remoteData);
   };
   if (pp.kind === 'lock') return takeRemote();
@@ -221,6 +219,12 @@ async function resolveConflict(pp, local, remoteData, remoteRev) {
   }
   // notes
   if (local.deleted) return takeRemote();
+  if (local.cdirty === false) {
+    // Only pinning, trash, notebook or own lock changed here: take Dropbox's version and redo those.
+    await takeRemote();
+    if (local.changes && Object.keys(local.changes).length) await V.applyOuter(pp.id, local.changes, !!local.changesAllow);
+    return;
+  }
   if (contentKey(local.data) === contentKey(remoteData)) {
     // Same content; only outer fields differ. Keep the newer whole record.
     if ((local.data.updated || 0) > (remoteData.updated || 0)) {
@@ -228,12 +232,6 @@ async function resolveConflict(pp, local, remoteData, remoteRev) {
       return;
     }
     return takeRemote();
-  }
-  if (local.cdirty === false) {
-    // Only pinning, trash, notebook or own lock changed here: take Dropbox's version and redo those.
-    await takeRemote();
-    if (local.changes && Object.keys(local.changes).length) await V.applyOuter(pp.id, local.changes, !!local.changesAllow);
-    return;
   }
   const mine = local.data;
   await takeRemote();

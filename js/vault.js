@@ -95,11 +95,19 @@ async function writeItem(p, data, check = null, meta = null) {
       const base = c && c.dirty ? c : null;
       row.cdirty = (base ? base.cdirty !== false : false) || !!meta.content;
       const ch = { ...((base && base.changes) || {}) };
-      for (const [k, v] of Object.entries(meta.change || {})) {
-        if (k === '$if') ch.$if = { ...(ch.$if || {}), ...v }; else ch[k] = v;
+      const cond = { ...(ch.$if || {}) };
+      const mc = meta.change || {};
+      let allowNow = !!(base && base.changesAllow);
+      for (const [k, v] of Object.entries(mc)) {
+        if (k === '$if') continue;
+        ch[k] = v;
+        // A condition belongs to the field it guards, and only to the save that set it.
+        if (mc.$if && k in mc.$if) cond[k] = mc.$if[k]; else delete cond[k];
+        if (k === 'notebookId' || k === 'ownLid') allowNow = !!meta.allow;
       }
+      if (Object.keys(cond).length) ch.$if = cond; else delete ch.$if;
       row.changes = ch;
-      row.changesAllow = !!((base && base.changesAllow) || meta.allow);
+      row.changesAllow = allowNow;
     }
     return row;
   });
@@ -315,7 +323,10 @@ async function persistNote(id, allow = false, mode = 'content', change = null, t
   else Object.assign(out, { title: p.title, html: p.html, tags: p.tags, atts: p.atts });
   const same = () => (S.rgen.get(id) || 0) === gen;
   S.notes.set(id, out);
-  if (same() && await writeItem(path.note(id), out, same, { content: mode === 'content', change: mode === 'outer' ? change : null, allow })) {
+  let wrote = false;
+  try { wrote = same() && await writeItem(path.note(id), out, same, { content: mode === 'content', change: mode === 'outer' ? change : null, allow }); }
+  catch (e) { if (S.notes.get(id) === out) S.notes.set(id, rec); throw e; }
+  if (wrote) {
     if (Object.keys(map).length) emit({ type: 'ids', id, map });
     if (deferred && target) emit({ type: 'deferred', id, n: deferred });
     for (const fid of drop) await deleteFileIfUnused(fid);
@@ -350,24 +361,39 @@ async function retryOuter(id, rec, allow, change, tries) {
   if (!cur) return; // deleted on the other device
   // A change made only if the note is still as expected (for example restoring a notebook only
   // brings back notes trashed with it, not ones trashed separately elsewhere).
-  if (change.$if && Object.entries(change.$if).some(([k, v]) => cur[k] !== v)) return;
+  const ch = applicable(change, cur);
+  if (!Object.keys(ch).length) return;
   const prev = {};
-  for (const k of Object.keys(change)) if (k !== '$if') { prev[k] = cur[k]; cur[k] = change[k]; }
-  try { await persistAny(id, allow, change, tries + 1); } catch (e) { Object.assign(cur, prev); throw e; }
+  for (const [k, v] of Object.entries(ch)) { prev[k] = cur[k]; cur[k] = v; }
+  try { await persistAny(id, allow, ch, tries + 1); } catch (e) { Object.assign(cur, prev); throw e; }
+}
+
+// The fields of a change that still apply to cur: a field with a condition ($if) is dropped when
+// the note no longer meets it (for example it was trashed separately on another device).
+function applicable(change, cur) {
+  const out = {};
+  for (const [k, v] of Object.entries(change)) {
+    if (k === '$if') continue;
+    if (change.$if && k in change.$if && cur[k] !== change.$if[k]) continue;
+    out[k] = v;
+  }
+  return out;
 }
 
 // Sync: Dropbox's version replaced ours, but ours only changed these outer fields: apply them again.
 export async function applyOuter(id, change, allow = false) {
   const cur = S.notes.get(id);
   if (!cur || !change) return;
-  if (change.$if && Object.entries(change.$if).some(([k, v]) => cur[k] !== v)) return;
+  const ch = applicable(change, cur);
+  if (!Object.keys(ch).length) return;
   const prev = {};
-  for (const [k, v] of Object.entries(change)) if (k !== '$if') { prev[k] = cur[k]; cur[k] = v; }
-  try { await persistAny(id, allow, change); emit({ type: 'note', id }); }
+  for (const [k, v] of Object.entries(ch)) { prev[k] = cur[k]; cur[k] = v; }
+  try { await persistAny(id, allow, ch); emit({ type: 'note', id }); }
   catch (e) {
     Object.assign(cur, prev);
     console.warn('Could not re-apply', id, e);
-    emit({ type: 'error', message: `A change to “${noteTitle(id)}” could not be kept, because the note was changed on another device at the same time. Please make it again.` });
+    emit({ type: 'error', message: e.locked ? e.message
+      : `A change to “${noteTitle(id)}” could not be kept, because the note was changed on another device at the same time. Please make it again.` });
   }
 }
 
