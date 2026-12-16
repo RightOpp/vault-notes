@@ -14,7 +14,7 @@ import { svg, icon, iconBtn, toast, errorToast, menu, dialog, confirmDlg, prompt
 import { $, el, debounce, fmtDate, fmtSize, ago, settings, saveSettings, download, safeFileName, b64 } from './util.js';
 import { DROPBOX_APP_KEY } from './config.js';
 
-export const VERSION = '1.1.0';
+export const VERSION = '1.1.1';
 const MOCK = new URLSearchParams(location.search).get('mock') === '1';
 const isImage = t => /^image\/(png|jpe?g|gif|webp|bmp|avif)$/.test(t || '');
 
@@ -1292,7 +1292,13 @@ async function init() {
   wire();
   if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
   if ('serviceWorker' in navigator && (location.hostname !== 'localhost' || new URLSearchParams(location.search).get('sw') === '1')) {
-    navigator.serviceWorker.register('sw.js').catch(e => console.warn('Service worker', e));
+    // A new version takes over in the background; offer to switch to it now.
+    const hadController = !!navigator.serviceWorker.controller;
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      if (!hadController) return; // first install, nothing to switch from
+      toast('A new version of Vault Notes is ready.', { ms: 600000, action: { label: 'Reload', run: async () => { await editor.flush(); location.reload(); } } });
+    });
+    navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then(r => r.update()).catch(e => console.warn('Service worker', e));
   }
   V.hooks.fetchFile = fetchFile;
   V.hooks.beforeRemote = (id, d) => editor.beforeRemote(id, d);
